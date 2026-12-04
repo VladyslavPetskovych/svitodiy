@@ -1,13 +1,20 @@
 import { CELL } from './layout.js'
 
 /**
- * Дерев'яний конвеєр (server/src/game/belts.js): чиста логіка й піксельне малювання без рушія.
+ * Дерев'яний конвеєр (server/src/game/belts.js + belt-sim.js): програвання розкладу, маршрути й піксельне малювання.
  *
- * Стрічка — клітинки 8×8 з напрямком: 0 → праворуч, 1 ↓, 2 ←, 3 ↑. Лінія — від жолоба джерела
- * (рибальська хата, шахта) за стрілками до скрині. Сервер шле розклад кожної лінії: bt — коли востаннє
- * зійшла річ, fl — що вже в дорозі [[коли, id]], queue — що зійде далі, space — скільки ще влізе в скриню.
- * Звідси рахуємо, де просто зараз кожна річ, — так само, як рахує сервер, тож риба доїжджає до скрині
- * саме тоді, коли там її й зарахують.
+ * Mini App нічого не моделює сама. Сервер шле стан конвеєра (state.belts):
+ *   cells — клітинки стрічки [x, y, напрямок] (0 → праворуч, 1 ↓, 2 ←, 3 ↑);
+ *   paths — шляхи від виходів будівель за стрілками: { cells, sink, sinkKind, end, srcs };
+ *   trips — що їде: [номер шляху, id речі, коли вирушила, коли доїде] — на horizon секунд уперед;
+ *   ev — як змінюються лічильники будівель: [мить, id будівлі, поле, ±скільки]
+ *        (out — що чекає вийти, in — на столі обробника, cut — під ножем, box — у скрині);
+ *   m — ці лічильники на мить снімка at; until — до якої миті розписано (перепитати стан раніше).
+ * Тож риба доїжджає до скрині саме тоді, коли сервер її там зарахує, і нічого не «стрибає».
+ *
+ * Як стрічка чіпляється до будівель (так само, як belt-sim.js на сервері):
+ *   вихід будівлі — клітинка стрічки поруч із нею (по стороні), що не дивиться в неї;
+ *   вхід — стрілка, що дивиться в будівлю-приймач.
  *
  * Вигляд — як ряд «Conveyor belts (wooden)» еталонного аркуша: темна дощата стрічка з поперечними
  * планками, що біжать, помаранчеві борти з залізними скобами й жовта стрілка.
@@ -20,87 +27,191 @@ export const DIRS = [
   [0, -1],
 ]
 
+const key = (x, y) => x + ',' + y
+
 /** Напрямок від клітинки a до сусідньої b (або -1). */
 export const dirOf = (a, b) => DIRS.findIndex(([dx, dy]) => b[0] - a[0] === dx && b[1] - a[1] === dy)
 
+/* ───── Програвання розкладу ───── */
+
+/** Лічильник будівлі на мить T: що було на мить снімка + зміни з журналу до T. */
+export function countAt(view, id, field, T) {
+  let n = view?.m?.[id]?.[field] ?? 0
+  for (const [t, eid, f, d] of view?.ev ?? []) if (eid === id && f === field && t <= T) n += d
+  return n
+}
+
+/** Скільки речей будівля вже поклала на стрічку після снімка (до T) — для шахти й хати. */
+export function departed(view, id, T) {
+  let n = 0
+  for (const [t, eid, f, d] of view?.ev ?? []) if (eid === id && f === 'out' && d < 0 && t > view.at && t <= T) n -= d
+  return n
+}
+
+/** Що їде просто зараз: { p — номер шляху, id, s — скільки клітинок проїхала, arr }. */
+export function tripsAt(view, T) {
+  const out = []
+  for (const [p, id, dep, arr] of view?.trips ?? []) if (dep <= T && T < arr) out.push({ p, id, s: ((T - dep) / 1000) * view.speed, arr })
+  return out
+}
+
+/** Скільки речей їде до будівлі на мить T. */
+export function comingTo(view, sinkId, T) {
+  let n = 0
+  for (const [p, , dep, arr] of view?.trips ?? []) if (view.paths[p]?.sink === sinkId && dep <= T && T < arr) n++
+  return n
+}
+
+/** Точка (px мапи) на шляху, проїхавши s клітинок від центру першої; d — напрямок у цій точці. */
+export function pointAt(cells, dirAt, s) {
+  const i = Math.max(0, Math.min(cells.length - 1, Math.floor(s)))
+  const [x, y] = cells[i]
+  const d = dirAt(x, y) ?? 0
+  const f = Math.min(1, s - i)
+  return { x: x * CELL + CELL / 2 + DIRS[d][0] * f * CELL, y: y * CELL + CELL / 2 + DIRS[d][1] * f * CELL, d }
+}
+
+/* ───── Куди веде стрічка ───── */
+
 /**
- * Напрямки для маршруту: кожна клітинка дивиться на наступну, остання — туди ж, куди передостання,
- * або в задану клітинку after (скриня, у яку заїжджає стрічка).
- * @param {[number, number][]} cells
- * @param {[number, number] | null} after
- * @returns {[number, number, number][]}
+ * Пройти за стрілками від клітинки (як beltGraph на сервері).
+ * dir — Map «x,y» → напрямок; machineAt(x, y) → { uid, kind, sink } | null.
+ * @returns {{ cells: [number, number][], end: 'sink'|'open'|'blocked'|'loop', sink: object | null }}
  */
-export function withDirs(cells, after = null) {
+export function traceBelt(start, dir, machineAt) {
+  const cells = []
+  const seen = new Set()
+  let [x, y] = start
+  for (;;) {
+    const k = key(x, y)
+    if (seen.has(k)) return { cells, end: 'loop', sink: null }
+    seen.add(k)
+    cells.push([x, y])
+    const d = dir.get(k)
+    if (d === undefined) return { cells, end: 'open', sink: null }
+    x += DIRS[d][0]
+    y += DIRS[d][1]
+    const m = machineAt(x, y)
+    if (m) return { cells, end: m.sink ? 'sink' : 'blocked', sink: m.sink ? m : null }
+    if (!dir.has(key(x, y))) return { cells, end: 'open', sink: null }
+  }
+}
+
+/* ───── Прокладання ───── */
+
+/** Ціна кроку: нова клітинка, поворот трохи дорожчий — щоб не було зигзагів. */
+const STEP = 10
+const TURN = 4
+
+/**
+ * Найкоротший маршрут нової стрічки — лише по вільних клітинках (уже покладену стрічку НЕ чіпає й не розвертає).
+ * starts — перші клітинки маршруту (будь-яка з них; напр. усі вільні клітинки довкола будівлі-джерела);
+ * goals — Map «x,y» → напрямок останньої клітинки (у будівлю-приймач чи в стрічку, куди вливаємось)
+ *         або null — вільний кінець (стрілка — як ішли);
+ * free(x, y) — чи можна тут класти (суша чи поміст, не під будівлею, без стрічки). Старти й цілі — завжди можна.
+ * limit — скільки клітинок найбільше (щоб не обходити пів острова).
+ * @returns {[number, number, number][] | null}
+ */
+export function findBeltRoute({ starts, goals, free, limit = 300 }) {
+  if (!starts.length || !goals.size) return null
+  const ok = (x, y) => free(x, y) || goals.has(key(x, y))
+  // Стан — клітинка й напрямок, яким у неї прийшли (4 — старт).
+  const cost = new Map()
+  const prev = new Map()
+  const heap = new MinHeap()
+  const sk = (x, y, d) => `${x},${y},${d}`
+  for (const [x, y] of starts) {
+    const s = sk(x, y, 4)
+    if (cost.has(s)) continue
+    cost.set(s, STEP)
+    prev.set(s, null)
+    heap.push(STEP, [x, y, 4, 1])
+  }
+  let end = null
+  while (heap.size) {
+    const [c, [x, y, d, n]] = heap.pop()
+    const s = sk(x, y, d)
+    if (c > cost.get(s)) continue
+    if (goals.has(key(x, y))) {
+      end = s
+      break
+    }
+    if (n >= limit) continue
+    for (let nd = 0; nd < 4; nd++) {
+      const nx = x + DIRS[nd][0]
+      const ny = y + DIRS[nd][1]
+      if (!ok(nx, ny)) continue
+      const ns = sk(nx, ny, nd)
+      const nc = c + STEP + (d !== 4 && d !== nd ? TURN : 0)
+      if (nc < (cost.get(ns) ?? Infinity)) {
+        cost.set(ns, nc)
+        prev.set(ns, s)
+        heap.push(nc, [nx, ny, nd, n + 1])
+      }
+    }
+  }
+  if (!end) return null
+  const cells = []
+  for (let s = end; s; s = prev.get(s)) {
+    const [x, y] = s.split(',').map(Number)
+    cells.push([x, y])
+  }
+  cells.reverse()
   return cells.map(([x, y], i) => {
-    const next = cells[i + 1] ?? after
-    let d = next ? dirOf([x, y], next) : -1
-    if (d < 0) d = i > 0 ? dirOf(cells[i - 1], [x, y]) : 0
+    const next = cells[i + 1]
+    let d = next ? dirOf([x, y], next) : goals.get(key(x, y))
+    if (d == null || d < 0) d = i > 0 ? dirOf(cells[i - 1], [x, y]) : 0
     return [x, y, Math.max(0, d)]
   })
 }
 
-/** Скільки мс їде річ від жолоба до скрині. */
-export const travelMs = (line, speed) => (line.path.length / speed) * 1000
-
-/**
- * Речі на лінії на мить T (серверний час): { id, s, t } — s — скільки клітинок проїхала від жолоба.
- * arrived — скільки вже доїхало до скрині з тих, що сервер ще не зарахував (для лічильника скрині).
- */
-export function lineAt(line, T, { gapMs, speed }) {
-  const travel = travelMs(line, speed)
-  const moving = []
-  let arrived = 0
-  let left = 0
-  if (!line.sink) return { moving, arrived, left: line.queue.length }
-  const put = (t, id) => {
-    if (T - t >= travel) arrived++
-    else if (T >= t) moving.push({ id, s: ((T - t) / 1000) * speed, t })
+/** Мінімальна купа пар [ціна, значення]. */
+class MinHeap {
+  constructor() {
+    this.k = []
+    this.v = []
   }
-  for (const [t, id] of line.fl) put(t, id)
-  // Що зійде з жолоба після останнього розрахунку на сервері — той самий розклад, що й там.
-  const n = Math.min(line.queue.length, line.space)
-  let k = 0
-  for (let t = line.bt + gapMs; k < n && t <= T; t += gapMs, k++) put(t, line.queue[k])
-  left = line.queue.length - k
-  return { moving, arrived, left }
-}
-
-/**
- * Рибообробня (server/src/game/cutter-def.js → cutUntil) на мить T: що на столі й коли ніж закінчив кожну рибу.
- * Риба — та, що вже лежала (d.in), і та, що за розкладом доїде стрічками (lines з sink === d.id).
- * Що саме було всередині, знає лише сервер (кидок кубика) — тож done лише каже, коли варто спитати новий стан.
- * maxCuts — на скільки риб вистачить струму (0 — нема струму чи стрічки з жолоба: ніж стоїть).
- * @returns {{ onTable: number, done: number[] }}
- */
-export function cutterAt(d, lines, T, cfg, cutMs, maxCuts = Infinity) {
-  const arrive = (d.in ?? []).map(([t]) => t)
-  for (const line of lines) {
-    if (line.sink !== d.id) continue
-    const travel = travelMs(line, cfg.speed)
-    for (const [t] of line.fl) arrive.push(t + travel)
-    const n = Math.min(line.queue.length, line.space)
-    for (let k = 1; k <= n; k++) arrive.push(line.bt + k * cfg.gapMs + travel)
+  get size() {
+    return this.k.length
   }
-  const came = arrive.filter((t) => t <= T).sort((a, b) => a - b)
-  const done = []
-  let free = d.cb ?? 0
-  for (const t of came) {
-    if (done.length >= maxCuts) break
-    const end = Math.max(t, free) + cutMs
-    if (end > T) break
-    done.push(end)
-    free = end
+  push(k, v) {
+    const K = this.k
+    const V = this.v
+    let i = K.length
+    K.push(k)
+    V.push(v)
+    while (i > 0) {
+      const p = (i - 1) >> 1
+      if (K[p] <= K[i]) break
+      ;[K[p], K[i]] = [K[i], K[p]]
+      ;[V[p], V[i]] = [V[i], V[p]]
+      i = p
+    }
   }
-  return { onTable: came.length - done.length, done }
-}
-
-/** Точка (px мапи) на лінії, проїхавши s клітинок від центру жолоба; dir — напрямок у цій точці. */
-export function pointAt(line, dirAt, s) {
-  const i = Math.max(0, Math.min(line.path.length - 1, Math.floor(s)))
-  const [x, y] = line.path[i]
-  const d = dirAt(x, y) ?? 0
-  const f = Math.min(1, s - i)
-  return { x: x * CELL + CELL / 2 + DIRS[d][0] * f * CELL, y: y * CELL + CELL / 2 + DIRS[d][1] * f * CELL, d }
+  pop() {
+    const K = this.k
+    const V = this.v
+    const top = [K[0], V[0]]
+    const lk = K.pop()
+    const lv = V.pop()
+    if (K.length) {
+      K[0] = lk
+      V[0] = lv
+      let i = 0
+      for (;;) {
+        const l = i * 2 + 1
+        const r = l + 1
+        let m = i
+        if (l < K.length && K[l] < K[m]) m = l
+        if (r < K.length && K[r] < K[m]) m = r
+        if (m === i) break
+        ;[K[m], K[i]] = [K[i], K[m]]
+        ;[V[m], V[i]] = [V[i], V[m]]
+        i = m
+      }
+    }
+    return top
+  }
 }
 
 /* ───── Малювання (канва в пікселях арту) ───── */

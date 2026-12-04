@@ -21,14 +21,14 @@ import { BuildingSheet } from './Home.jsx'
 import { DogSheet, FarmSheet, Hearts, SeedBar } from './islandFarm.jsx'
 import { CraftSheet, MachineSheet, ResetSheet, WorkshopSheet } from './islandCraft.jsx'
 import { windWatts } from '../wind.js'
-import { cutterAt, lineAt } from '../walk/belts.js'
+import { comingTo, countAt, departed } from '../walk/belts.js'
 import { GENERATORS, genWatts } from '../generators.js'
 import { solarFactor } from '../solar.js'
 import { ClosetSheet } from './islandWardrobe.jsx'
 
 const BUILDINGS = new Set(['house', 'garden', 'workshop', 'lighthouse', 'pier'])
 const NO_DECO = []
-const NO_BELTS = { cells: [], lines: [], speed: 2.5, gapMs: 2000, at: 0 }
+const NO_BELTS = { cells: [], paths: [], trips: [], ev: [], m: {}, speed: 2.5, gapMs: 2000, at: 0, until: 0 }
 const DEFAULT_FLOOR_STATE = { ...DEFAULT_FLOOR, owned: [DEFAULT_FLOOR.p] }
 const DOG_IDS = DOGS.map((d) => d.id)
 const ICONS = { chest: '🎁', fishing: '🎣', boat: '⛵', exit: '🚪', bed: '🛏️', stove: '🔥', shelf: '📚', farmshop: '🌱', workbench: '🪚', closet: '👕', sail_home: '⛵', winter_sign: '🪧', winter_fire: '🔥', windmill: '🌬️', solar: '☀️', battery: '🔋', furnace: '🔥', e_bench: '⚙️', tree: '🌱', rubber: '🟤', mine: '⛏️', net: '🥅', fishhut: '🛖', crate: '📦', cutter: '🔪', crusher: '⚒️' }
@@ -68,9 +68,15 @@ const CUTTER_KIND = 'fish_cutter'
 const CRUSHER_KIND = 'stone_crusher'
 /** Обробники конвеєра: беруть своє зі стрічки, віддають, що вийшло, далі. Написи — за видом. */
 const PROC = {
-  [CUTTER_KIND]: { act: 'cutter', name: 'Рибообробня', what: 'рибу', in: '🐟', out: '🦴', icon: '🔪', verb: 'Ріже', cutSec: 4, energy: 5 },
-  [CRUSHER_KIND]: { act: 'crusher', name: 'Каменедробарка', what: 'камінь', in: '🪨', out: '💠', icon: '⚒️', verb: 'Дробить', cutSec: 3, energy: 3 },
+  [CUTTER_KIND]: { act: 'cutter', name: 'Рибообробня', what: 'рибу', takes: 'fish', from: 'від хати', in: '🐟', out: '🦴', icon: '🔪', verb: 'Ріже', cutSec: 4, energy: 5 },
+  [CRUSHER_KIND]: { act: 'crusher', name: 'Каменедробарка', what: 'камінь', takes: 'stone', from: 'від шахти', in: '🪨', out: '💠', icon: '⚒️', verb: 'Дробить', cutSec: 3, energy: 3 },
 }
+/** Куди везе стрічка — назва приймача в знахідному відмінку. */
+const SINK_TO = { belt_crate: 'скриню', [CUTTER_KIND]: 'рибообробню', [CRUSHER_KIND]: 'каменедробарку' }
+const SINK_NAME = { belt_crate: 'скриня', [CUTTER_KIND]: 'рибообробня', [CRUSHER_KIND]: 'каменедробарка' }
+const SINK_OF = { belt_crate: 'скрині', [CUTTER_KIND]: 'рибообробні', [CRUSHER_KIND]: 'каменедробарки' }
+/** Чи приймач бере таке (як на сервері, belts.js): скриня — усе, рибообробня — рибу, дробарка — камінь. what — 'fish' | 'stone' | 'any'. */
+const sinkTakes = (sinkKind, what) => sinkKind === 'belt_crate' || (sinkKind === CUTTER_KIND && what === 'fish') || (sinkKind === CRUSHER_KIND && what === 'stone')
 const isProc = (k) => !!PROC[k]
 const PROC_ACTS = new Set(Object.values(PROC).map((p) => p.act))
 /** Скільки риби в хаті. */
@@ -226,33 +232,37 @@ export default function IslandWalk({ start = 'island' }) {
       d.k === TREE_KIND ? String(treeStage(catalog.trees, d, now)) : `${treeStage(catalog.rubber, d, now)}${rubberNow(catalog.rubber, d, now).ready > 0 ? 'f' : ''}`
     )
     .join(',')
-  // Рибообробня рубає, поки на столі риба (за розкладом стрічок, server/src/game/cutter-def.js) — «1»/«0» на кожну.
   /** Налаштування обробника з каталогу (server/src/game/belts.js → processors), запасні — з PROC. */
-  const procCfg = (k) => ({ ...PROC[k], ...(catalog.belts?.processors?.[k] ?? (k === CUTTER_KIND ? catalog.belts?.cutter : null) ?? {}) })
+  const procCfg = (k) => ({ ...PROC[k], ...(catalog.belts?.processors?.[k] ?? {}) })
   const beltCfg = state.belts ?? NO_BELTS
   const networks = state.cables?.networks ?? NO_DECO
+  // Розклад конвеєра — за серверним годинником: зсув від годинника телефона на мить снімка.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- зсув рахуємо лише з новим снімком
+  const beltSkew = useMemo(() => (beltCfg.at ? beltCfg.at - Date.now() : 0), [beltCfg])
+  /** Серверний час «зараз» для розкладу конвеєра. */
+  const beltT = now + beltSkew
   /**
-   * Чи може рибообробня різати: кабель до мережі з енергією (energy Вт·год за рибу) і стрічка з жолоба до скрині.
-   * cuts — на скільки риб вистачить заряду мережі (0 — ніж стоїть).
+   * Обробник на мить beltT (усе з розкладу сервера): що на столі, чи ріже, скільки готового чекає;
+   * мережа й чи вистачає струму на наступну річ.
    */
-  const cutterPower = (d) => {
+  const procNow = (d) => {
     const per = procCfg(d.k).energy
     const net = networks.find((n) => n.devices.includes(d.id)) ?? null
-    const out = beltCfg.lines.some((l) => l.src === d.id && l.sinkKind === 'belt_crate')
-    const cuts = net && out ? Math.floor((net.stored + 1e-9) / per) : 0
-    return { net, out, per, cuts, powered: !!net && net.stored + 1e-9 >= per }
+    return {
+      net,
+      per,
+      powered: !!net && net.stored + 1e-9 >= per,
+      onTable: Math.max(0, countAt(beltCfg, d.id, 'in', beltT)),
+      cutting: countAt(beltCfg, d.id, 'cut', beltT) > 0,
+      ready: Math.max(0, countAt(beltCfg, d.id, 'out', beltT)),
+    }
   }
-  /** Рибообробня на мить now з урахуванням струму й вихідної стрічки. */
-  const cutterNow = (d) => {
-    const p = cutterPower(d)
-    return { ...p, ...cutterAt(d, beltCfg.lines, now, beltCfg, procCfg(d.k).cutSec * 1000, p.cuts) }
-  }
-  // Спрайт: 0 — без струму (лампа темна), 1 — під струмом, 2 — рубає (риба на столі, є куди віддавати).
+  // Спрайт: 0 — без струму (лампа темна), 1 — під струмом, 2 — ріже (ніж зайнятий).
   const cutterStages = rawDeco
     .filter((d) => isProc(d.k))
     .map((d) => {
-      const v = cutterNow(d)
-      return v.cuts > 0 && v.onTable > 0 ? '2' : v.powered ? '1' : '0'
+      const v = procNow(d)
+      return v.cutting ? '2' : v.powered ? '1' : '0'
     })
     .join(',')
   const deco = useMemo(() => {
@@ -625,7 +635,7 @@ export default function IslandWalk({ start = 'island' }) {
     const d = deco.find((x) => x.id === id.slice('mine:'.length))
     if (!d || collectingMine.current) return
     const v = mineView(id)
-    if (v.ready < 1) return say(v.belt ? `⛏️ ${v.belt}` : `⛏️ Копають · камінь за ${shortDuration(v.nextIn)}`, id, 'calm')
+    if (v.ready < 1) return say(`⛏️ Копають · камінь за ${shortDuration(v.nextIn)}${v.belt ? ` · ${v.belt}` : ''}`, id, 'calm')
     collectingMine.current = true
     const res = await act('POST', `/home/mine/${d.id}/collect`)
     collectingMine.current = false
@@ -634,49 +644,56 @@ export default function IslandWalk({ start = 'island' }) {
     say(`${shortGot(items, res.got)}${v.ready >= v.cap ? ' · шахта була повна!' : ''}`, id, 'good', 'coins')
   }
 
-  /* ───── Конвеєр: стрічки везуть рибу з хат і камінь із шахт у скрині (server/src/game/belts.js) ───── */
-  const beltsState = state.belts ?? null
-  const beltLineOf = (srcId) => beltsState?.lines.find((l) => l.src === srcId) ?? null
-  /** Скільки речей стрічка вже забрала з джерела за розкладом (сервер зарахує при наступному читанні). */
-  const beltGone = (srcId) => {
-    const l = beltLineOf(srcId)
-    if (!l?.sink) return 0
-    return l.queue.length - lineAt(l, now, beltsState).left
-  }
+  /* ───── Конвеєр (server/src/game/belts.js + belt-sim.js): Mini App лише програє розклад state.belts ───── */
+  /** Шляхи від виходів будівлі (кожен — аж до кінця, куди веде, і крізь злиття з іншими стрічками). */
+  const pathsFrom = (id) => beltCfg.paths.filter((p) => p.srcs?.includes(id))
+  /** Чи приймач уже повний на мить beltT (тоді стрічка до нього стоїть). */
+  const sinkFull = (p) =>
+    p.sinkKind === 'belt_crate'
+      ? countAt(beltCfg, p.sink, 'box', beltT) >= (beltCfg.crateCap ?? 60)
+      : countAt(beltCfg, p.sink, 'in', beltT) + countAt(beltCfg, p.sink, 'cut', beltT) >= (procCfg(p.sinkKind).inCap ?? 6)
   /**
-   * Шахта: скільки каменю чекає (без того, що стрічка вже забрала за розкладом) і куди везе стрічка з жолоба.
+   * Куди везе стрічка від джерела, що дає what ('fish' | 'stone' | 'drops'): { ok, text } або null — стрічки нема.
+   * ok — чи хоч одна стрічка справді везе (у кінці приймач, що таке бере).
+   */
+  const beltWhere = (id, what) => {
+    const ps = pathsFrom(id)
+    if (!ps.length) return null
+    const go = ps.filter((p) => p.end === 'sink' && sinkTakes(p.sinkKind, what))
+    if (go.length) {
+      const free = go.find((p) => !sinkFull(p))
+      return free ? { ok: true, text: `🛤 везе в ${SINK_TO[free.sinkKind]}` } : { ok: true, text: `🛤 чекає: ${SINK_NAME[go[0].sinkKind]} повна` }
+    }
+    const p = ps[0]
+    const why =
+      p.end === 'sink'
+        ? `${SINK_NAME[p.sinkKind] ?? 'будівля'} таке не бере`
+        : p.end === 'loop'
+          ? 'стрічка ходить по колу'
+          : p.end === 'blocked'
+            ? 'стрічка впирається в будівлю'
+            : 'стрічка обривається — доведи до скрині'
+    return { ok: false, text: `🛤 стоїть: ${why}` }
+  }
+
+  /**
+   * Шахта: скільки каменю чекає (без того, що стрічка вже повезла за розкладом) і куди везе стрічка.
    * Камінь, що лишився, можна забрати й тапом — стрічка просто візьме наступний.
    */
   const mineView = (id) => {
     const d = actOf(id) === 'mine' ? deco.find((x) => x.id === id.slice('mine:'.length)) : null
     if (!d) return null
     const v = mineNow(catalog.mine, d, now)
-    const line = beltLineOf(d.id)
-    const ready = Math.max(0, v.ready - beltGone(d.id))
-    const belt = !line
-      ? null
-      : !line.sink
-        ? '🛤 стрічка обривається — доведи до скрині чи каменедробарки'
-        : line.sinkKind === CRUSHER_KIND
-          ? '🛤 везе в каменедробарку'
-          : line.sinkKind === CUTTER_KIND
-            ? '🛤 стоїть: рибообробня не бере каміння'
-            : '🛤 везе в скриню'
-    return { d, ...v, ready, belt }
+    const ready = Math.max(0, v.ready - departed(beltCfg, d.id, beltT))
+    return { d, ...v, ready, belt: beltWhere(d.id, 'stone')?.text ?? null }
   }
-  /** Скриня конвеєра: що в ній (з тим, що вже доїхало за розкладом) і що ще в дорозі. */
+  /** Скриня конвеєра: що в ній на мить beltT (з тим, що вже доїхало) і що ще в дорозі. */
   const crateView = (id) => {
     const d = actOf(id) === 'crate' ? deco.find((x) => x.id === id.slice('crate:'.length)) : null
     if (!d) return null
-    const lines = (beltsState?.lines ?? []).filter((l) => l.sink === d.id)
-    let n = Object.values(d.f ?? {}).reduce((s, k) => s + k, 0)
-    let coming = 0
-    for (const l of lines) {
-      const v = lineAt(l, now, beltsState)
-      n += v.arrived
-      coming += v.moving.length
-    }
-    return { d, n, cap: beltsState?.crateCap ?? 60, coming, lines: lines.length }
+    const n = Math.max(0, countAt(beltCfg, d.id, 'box', beltT))
+    const lines = beltCfg.paths.filter((p) => p.sink === d.id && p.srcs?.length).length
+    return { d, n, cap: beltCfg.crateCap ?? 60, coming: comingTo(beltCfg, d.id, beltT), lines }
   }
   const collectingCrate = useRef(false)
   /** Забрати все зі скрині — написом над нею. */
@@ -684,7 +701,7 @@ export default function IslandWalk({ start = 'island' }) {
     const v = crateView(id)
     if (!v || collectingCrate.current) return
     if (v.n < 1) {
-      const why = v.coming ? `🛤 Їде ${v.coming} — ось-ось буде` : v.lines ? '📦 Порожньо — джерелу ще нічого везти' : '📦 Порожньо — підведи стрічку від хати чи шахти (🔨 → 🛤 Конвеєр)'
+      const why = v.coming ? `🛤 Їде ${v.coming} — ось-ось буде` : v.lines ? '📦 Порожньо — джерелу ще нічого везти' : '📦 Порожньо — проклади стрічку від хати чи шахти (🔨 → 🛤 Конвеєр)'
       return say(why, id, 'calm')
     }
     collectingCrate.current = true
@@ -696,36 +713,41 @@ export default function IslandWalk({ start = 'island' }) {
   }
 
   /**
-   * Рибообробня: скільки риби на столі (з тією, що доїхала за розкладом), скільки нарізаного ще чекає на жолоб
-   * і чого їй бракує: струму, стрічки з рибою чи стрічки від жолоба до скрині. Тапом нарізане не забирають — лише стрічкою.
+   * Обробник (рибообробня, каменедробарка): що на столі, чи ріже, скільки готового чекає, і чого бракує —
+   * струму, стрічки з сировиною чи стрічки, що повезе готове. Готове можна забрати й тапом.
    */
-  const cutterView = (id) => {
+  const procView = (id) => {
     const d = PROC_ACTS.has(actOf(id)) ? deco.find((x) => x.id === id.slice(actOf(id).length + 1)) : null
     if (!d || !isProc(d.k)) return null
-    const p = PROC[d.k]
-    const v = cutterNow(d)
-    const ready = Math.max(0, (d.o?.length ?? 0) - beltGone(d.id))
-    const feeds = beltCfg.lines.filter((l) => l.sink === d.id).length
+    const p = procCfg(d.k)
+    const v = procNow(d)
+    const feeds = beltCfg.paths.some((q) => q.sink === d.id && q.srcs?.length)
+    const out = beltWhere(d.id, 'drops')
     const status = !v.net
       ? '🔌 без дроту'
       : !v.net.capacity
         ? '🔋 немає акумулятора'
         : !v.powered
           ? `⚡ мало енергії (${v.per} Вт·год за ${p.what})`
-          : !v.out
-            ? '🛤 нема стрічки з жолоба до скрині'
-            : !feeds
-              ? d.k === CRUSHER_KIND
-                ? '🛤 підведи стрічку від шахти'
-                : '🛤 підведи стрічку з рибою'
-              : `⚡ ${v.per} Вт·год за ${p.what} · 🛤 везе далі`
-    return { d, p, onTable: v.onTable, ready, feeds, status, working: v.cuts > 0 && v.onTable > 0 }
+          : !feeds
+            ? `🛤 підведи стрічку ${p.from}`
+            : out
+              ? `⚡ ${v.per} Вт·год за ${p.what} · ${out.text}`
+              : `⚡ ${v.per} Вт·год за ${p.what} · готове — тапом`
+    return { d, p, ...v, feeds, out, status }
   }
-  /** Тап по рибообробні: що з нею зараз — написом над нею. */
-  const cutterInfo = (id) => {
-    const v = cutterView(id)
-    if (!v) return
-    say(v.working ? `${v.p.icon} ${v.p.verb} · на столі ${v.onTable} ${v.p.in}` : `${v.p.icon} ${v.status}`, id, 'calm')
+  const collectingProc = useRef(false)
+  /** Тап по обробнику: є готове — забрати; ні — що з ним зараз, написом над ним. */
+  const procAction = async (id) => {
+    const v = procView(id)
+    if (!v || collectingProc.current) return
+    if (v.ready < 1) return say(v.cutting || v.onTable ? `${v.p.icon} ${v.p.verb} · на столі ${v.onTable} ${v.p.in}` : `${v.p.icon} ${v.status}`, id, 'calm')
+    collectingProc.current = true
+    const res = await act('POST', `/home/processor/${v.d.id}/collect`, {}, { onError: (m) => say(m, id, 'calm') })
+    collectingProc.current = false
+    if (!res) return
+    haptic('success')
+    say(shortGot(items, res.got), id, 'good', 'coins')
   }
 
   /** Рибальська хата: стан для панелі — рівень, скільки риби, чи ловить, що коштує покращення. */
@@ -738,11 +760,10 @@ export default function IslandWalk({ start = 'island' }) {
     const net = networks.find((n) => n.devices.includes(d.id))
     const next = levels[lv] ?? null
     // Що конвеєр уже повіз (за розкладом, ще до нового стану з сервера) — уже не в хаті.
-    const fish = Math.max(0, hutFish(d) - beltGone(d.id))
+    const fish = Math.max(0, hutFish(d) - departed(beltCfg, d.id, beltT))
     const status = !net ? '🔌 без дроту' : !net.capacity ? '🔋 немає акумулятора' : net.stored > 0 ? `⚡ ловить · раз на ${levels[lv - 1]?.everyMin ?? 6} хв` : '⚡ нема енергії'
-    const belt = beltLineOf(d.id)
-    const into = belt?.sinkKind === CUTTER_KIND ? '🛤 везе в рибообробню' : belt?.sinkKind === CRUSHER_KIND ? '🛤 стоїть: каменедробарка бере лише камінь' : '🛤 везе в скриню'
-    return { d, lv, cap, fish, next, status: belt?.sink ? `${status} · ${into}` : status, working: !!net && net.stored > 0 }
+    const belt = beltWhere(d.id, 'fish')
+    return { d, lv, cap, fish, next, status: belt ? `${status} · ${belt.text}` : status, working: !!net && net.stored > 0 }
   }
   const hutBusy = useRef(false)
   /** Відкрита картка покращення хати (id хати) — над панеллю дії, не на весь екран. */
@@ -799,7 +820,7 @@ export default function IslandWalk({ start = 'island' }) {
     else if (actOf(id) === 'rubber') rubberAction(id)
     else if (actOf(id) === 'mine') mineAction(id)
     else if (actOf(id) === 'crate') crateAction(id)
-    else if (PROC_ACTS.has(actOf(id))) cutterInfo(id)
+    else if (PROC_ACTS.has(actOf(id))) procAction(id)
     else if (actOf(id) === 'net') netInfo(id)
     else if (actOf(id) === 'fishhut') hutCollect(id)
     else if (id === 'house') goScene('home')
@@ -1017,17 +1038,6 @@ export default function IslandWalk({ start = 'island' }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- перераховуємо лише за зміною кабелів
   }, [state.cables])
 
-  // Стрічки змінились — маршрут і виділення конвеєра перераховуємо.
-  useEffect(() => {
-    if (cat !== 'belt') return
-    if (wireStart && wireEnd) setWireRoute(engine.current?.routeBelt(wireStart, wireEnd.crate ? { crate: wireEnd.crate } : wireEnd) ?? null)
-    if (wireSel) {
-      const seg = engine.current?.beltSegment(wireSel.at) ?? []
-      setWireSel(seg.length ? { ...wireSel, cells: seg } : null)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- перераховуємо лише за зміною стрічок
-  }, [state.belts])
-
   /** Мережа, до якої належить клітинка (або null). */
   const netAt = ([x, y]) => (state.cables?.networks ?? []).find((n) => n.cells.some(([cx, cy]) => cx === x && cy === y)) ?? null
 
@@ -1143,9 +1153,10 @@ export default function IslandWalk({ start = 'island' }) {
   }
 
   /*
-   * Конвеєр — так само двома тапами: звідки (жолоб хати чи шахти, будь-яка клітинка чи кінець стрічки) і куди
-   * (клітинка або скриня). Маршрут обходить будівлі; стрілки — від початку до кінця. По вже покладеній стрічці —
-   * даром (лише розвертається). Зняття — тап по стрічці виділяє прямий відрізок.
+   * Конвеєр — так само двома тапами: звідки (будівля-джерело — шахта, хата, обробник; кінець стрічки з червоним
+   * хрестиком; вільна клітинка) і куди (будівля-приймач — скриня, обробник; наявна стрічка, щоб влитися;
+   * вільна клітинка). Маршрут сам обходить будівлі й інші стрічки; стрілки — від початку до кінця.
+   * Зняття — тап по стрічці виділяє прямий відрізок.
    */
   const planks = state.inventory?.plank ?? 0
   const beltCost = catalog.belts?.cost?.plank ?? 1
@@ -1163,10 +1174,12 @@ export default function IslandWalk({ start = 'island' }) {
     }
     return sum
   }
+  /** Чи це той самий кінець маршруту (будівля чи клітинка). */
+  const sameEnd = (a, b) => !!a && !!b && (a.machine ? a.machine === b.machine : !!b.cell && a.cell[0] === b.cell[0] && a.cell[1] === b.cell[1])
 
   /** Тап по острову в режимі конвеєра. */
   const beltTap = (ev) => {
-    const { cell } = ev
+    const { cell, machine } = ev
     if (wireTool === 'cut') {
       const seg = cell ? (engine.current?.beltSegment(cell) ?? []) : []
       if (!seg.length) {
@@ -1178,37 +1191,68 @@ export default function IslandWalk({ start = 'island' }) {
       setWireSel({ cells: seg, at: cell })
       return
     }
-    if (!wireStart) {
-      // Скриня — лише кінець стрічки; рибообробня має ще й жолоб — з нього й починають (ev.source).
-      if (ev.crate && !ev.source) {
-        haptic('warning')
-        say('Скриня — це кінець стрічки. Почни від жолоба хати, шахти чи рибообробні', at(ev), 'calm')
+    const here = machine ? { machine: machine.uid, kind: machine.kind } : cell ? { cell } : null
+    if (!here) return
+    // Тап у початок — скасувати.
+    if (sameEnd(wireStart, here)) return clearWire()
+    // Ще без початку — або тап по іншому джерелу, коли маршруту ще нема: це новий початок.
+    if (!wireStart || (machine?.src && !machine.sink && !wireRoute)) {
+      if (machine) {
+        if (!machine.src) {
+          haptic('warning')
+          say('Скриня — кінець стрічки. Почни від шахти, рибальської хати чи обробника', at(ev), 'calm')
+          return
+        }
+        haptic('select')
+        setWireStart(here)
+        setWireEnd(null)
+        setWireRoute(null)
         return
       }
-      if (!cell || !engine.current?.beltGround(cell)) {
+      const b = engine.current?.beltAt(cell)
+      if (!b) {
         haptic('warning')
         say('Стрічка лягає на сушу чи поміст, в обхід будівель', at(ev), 'error')
         return
       }
+      if (b.kind === 'belt' && !b.end) {
+        haptic('warning')
+        say('Продовжити можна лише з кінця стрічки (червоний хрестик) — або почни від будівлі', at(ev), 'calm')
+        return
+      }
       haptic('select')
-      setWireStart(cell)
+      setWireStart(here)
       return
     }
-    // Тап у початок (чи в рибообробню, з жолоба якої почали) — скасувати: у себе ж стрічка не заїде.
-    if ((!ev.crate || ev.source) && cell && cell[0] === wireStart[0] && cell[1] === wireStart[1]) {
-      clearWire()
-      return
-    }
-    const to = ev.crate ? { crate: ev.crate } : cell
-    const route = to ? engine.current?.routeBelt(wireStart, to) : null
-    if (!route) {
+    const route = engine.current?.routeBelt(wireStart, here)
+    if (!route) return
+    if (route.error) {
       haptic('warning')
-      say('Туди стрічка не дотягнеться — лише сушею чи помостом, в обхід будівель', at(ev), 'error')
+      say(route.error, at(ev), 'error')
       return
     }
     haptic('select')
-    setWireEnd(ev.crate ? { crate: ev.crate, kind: ev.crateKind } : cell)
+    // Кінець на наявній стрічці — влилися в неї (далі від кінця вже не продовжиш).
+    setWireEnd(here.cell ? { ...here, belt: engine.current?.beltAt(cell)?.kind === 'belt' } : here)
     setWireRoute(route)
+  }
+
+  /** Що дає джерело, з якого почали: 'fish' | 'stone' | 'drops' (обробник) | null (почали з клітинки). */
+  const startGives = (start) => (!start?.machine ? null : start.kind === HUT_KIND ? 'fish' : start.kind === 'mine' ? 'stone' : isProc(start.kind) ? 'drops' : null)
+  /** Куди поїде після прокладання — напис (і чи все гаразд). */
+  const beltResult = (route, start) => {
+    const r = route?.result
+    if (!r) return { ok: true, text: '' }
+    if (r.end === 'sink') {
+      const gives = startGives(start)
+      const to = SINK_OF[r.sink?.kind] ?? 'будівлі'
+      if (gives && !sinkTakes(r.sink?.kind, gives)) return { ok: false, text: `🛤 Дійшла до ${to}, але ${SINK_NAME[r.sink?.kind] ?? 'вона'} таке не бере` }
+      return { ok: true, done: true, text: `🛤 Стрічка дійшла до ${to} — повезла!` }
+    }
+    if (r.end === 'self') return { ok: false, text: '🛤 Стрічка вертається в ту ж будівлю — нічого не поїде' }
+    if (r.end === 'blocked') return { ok: false, text: '🛤 Стрічка впирається в будівлю, що нічого не бере' }
+    if (r.end === 'loop') return { ok: false, text: '🛤 Стрічка пішла по колу — речі нікуди не доїдуть' }
+    return { ok: true, open: true, text: '' }
   }
 
   /** Прокласти запропоновану стрічку (платиш лише за нові клітинки). */
@@ -1221,17 +1265,18 @@ export default function IslandWalk({ start = 'island' }) {
       say(`Треба 🪵 ${need}, є ${planks} — дошки роблять на верстаті з колод`, cellAt(end), 'error')
       return
     }
+    const res = beltResult(wireRoute, wireStart)
     setBusy(true)
     const sum = await beltRequest('POST', wireRoute.cells)
     setBusy(false)
     if (!sum) return
-    haptic('success')
-    const toCrate = !!wireEnd.crate
-    const where = wireEnd.kind === CUTTER_KIND ? 'до рибообробні' : wireEnd.kind === CRUSHER_KIND ? 'до каменедробарки' : 'до скрині'
-    say(toCrate ? `🛤 Стрічка дійшла ${where} — повезла!` : sum.added ? `🛤 +${sum.added} м стрічки` : '🛤 Стрічку розвернуто', cellAt(end), 'good', toCrate ? 'coins' : null)
-    if (toCrate) return clearWire()
-    // Наступна ділянка — від кінця щойно покладеної.
-    setWireStart([end[0], end[1]])
+    haptic(res.ok ? 'success' : 'warning')
+    const merged = !!wireEnd.belt
+    const text = res.text || (merged ? '🛤 Влилась у стрічку — та ще нікуди не веде' : sum.added ? `🛤 +${sum.added} м стрічки · веди далі` : '🛤 Стрічку розвернуто')
+    say(text, cellAt(end), res.ok ? 'good' : 'error', res.done ? 'coins' : null)
+    if (!res.open || merged) return clearWire()
+    // Вільний кінець — наступна ділянка від нього.
+    setWireStart({ cell: [end[0], end[1]] })
     setWireEnd(null)
     setWireRoute(null)
   }
@@ -1383,19 +1428,20 @@ export default function IslandWalk({ start = 'island' }) {
     act('GET', '/state', undefined, { silent: true })
   }, [ready, ripe, now, act])
 
-  // Рибообробня дорізала рибу після останнього стану — що було всередині, знає лише сервер: питаємо новий стан
-  // (не частіше, ніж раз на 4 с, і лише поки є що різати).
-  const cutDue = rawDeco.some((d) => isProc(d.k) && cutterNow(d).done.some((t) => t > beltCfg.at))
-  const cutAsked = useRef(0)
+  // Розклад конвеєра сервер шле на ~45 с уперед (state.belts.until): ще до кінця просимо свіжий стан, поки стрічки
+  // справді щось возять (є лінія від джерела чи щось зміниться за розкладом). Не частіше, ніж раз на 8 с.
+  const beltLive = beltCfg.ev.length > 0 || beltCfg.paths.some((p) => p.srcs?.length)
+  const beltDue = beltLive && beltCfg.until > 0 && beltT >= beltCfg.until - 12_000
+  const beltAsked = useRef(0)
   useEffect(() => {
-    if (!ready || !cutDue || Date.now() - cutAsked.current < 4000) return
-    cutAsked.current = Date.now()
+    if (!ready || !beltDue || document.visibilityState !== 'visible' || Date.now() - beltAsked.current < 8000) return
+    beltAsked.current = Date.now()
     act('GET', '/state', undefined, { silent: true })
-  }, [ready, cutDue, now, act])
+  }, [ready, beltDue, now, act])
 
   // Що їде стрічками: рибі — колір і форма риби, решті — грудочка свого кольору (walk/belts.js).
   const beltItems = useMemo(() => {
-    const ids = new Set((state.belts?.lines ?? []).flatMap((l) => [...l.queue, ...l.fl.map((f) => f[1])]))
+    const ids = new Set((state.belts?.trips ?? []).map((t) => t[1]))
     return Object.fromEntries(
       [...ids].map((id) => {
         const it = itemOf(items, id)
@@ -1409,6 +1455,22 @@ export default function IslandWalk({ start = 'island' }) {
   useEffect(() => {
     engine.current?.setWorld({ home: { levels: home.levels, pos: home.pos ?? {} }, chestOpen, deco, interior, nodes, cables: state.cables, belts: state.belts, beltItems })
   }, [ready, home.levels, home.pos, chestOpen, deco, interior, nodes, state.cables, state.belts, beltItems])
+
+  // Стрічки змінились (свої чи сусіда по острову) — маршрут і виділення конвеєра перераховуємо з новими
+  // (після setWorld вище, щоб рушій уже мав нові стрічки).
+  useEffect(() => {
+    if (cat !== 'belt') return
+    if (wireStart && wireEnd) {
+      const r = engine.current?.routeBelt(wireStart, wireEnd)
+      setWireRoute(r && !r.error ? r : null)
+      if (!r || r.error) setWireEnd(null)
+    }
+    if (wireSel) {
+      const seg = engine.current?.beltSegment(wireSel.at) ?? []
+      setWireSel(seg.length ? { ...wireSel, cells: seg } : null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- перераховуємо лише за зміною стрічок
+  }, [state.belts])
 
   // Поле: що де росте (оновлюється й саме — волога грядка дорослішає без запитів).
   // need — значок над грядкою (💧 🧺 🌱): що їй треба, видно здалеку. 🌱 — лише якщо є що садити.
@@ -1518,7 +1580,7 @@ export default function IslandWalk({ start = 'island' }) {
             : islandSpot(catalog, near)
   const hut = !build && !indoors && !wild ? hutView(near) : null
   const crate = !build && !indoors && !wild ? crateView(near) : null
-  const cutter = !build && !indoors && !wild ? cutterView(near) : null
+  const cutter = !build && !indoors && !wild ? procView(near) : null
   const mineV = !build && !indoors && !wild ? mineView(near) : null
   const showSeeds = !build && !indoors && (plotV ? plotV.action === 'plant' || plotV.action === 'till' : actOf(near) === 'farmshop')
   const hasBench = deco.some((d) => d.k === 'workbench')
@@ -1651,11 +1713,12 @@ export default function IslandWalk({ start = 'island' }) {
                     start={wireStart}
                     end={wireEnd}
                     route={wireRoute}
+                    outcome={wireRoute ? beltResult(wireRoute, wireStart) : null}
                     sel={wireSel}
                     planks={planks}
                     cost={beltCost}
                     hasSource={deco.some((d) => d.k === HUT_KIND || d.k === 'mine' || isProc(d.k))}
-                    hasCrate={deco.some((d) => d.k === 'belt_crate' || isProc(d.k))}
+                    hasSink={deco.some((d) => d.k === 'belt_crate' || isProc(d.k))}
                     busy={busy}
                     onLay={layBelt}
                     onCut={cutBelt}
@@ -1798,11 +1861,11 @@ export default function IslandWalk({ start = 'island' }) {
                                 : hut
                                   ? `Рівень ${hut.lv} · 🐟 ${hut.fish}/${hut.cap} · ${hut.status}`
                                   : crate
-                                    ? `📦 ${crate.n}/${crate.cap}${crate.coming ? ` · 🛤 ще ${crate.coming} в дорозі` : crate.lines ? ' · стрічка під\'єднана' : ' · підведи стрічку'}`
+                                    ? `📦 ${crate.n}/${crate.cap}${crate.n >= crate.cap ? ' · повна — забери, і стрічка поїде' : crate.coming ? ` · 🛤 ще ${crate.coming} в дорозі` : crate.lines ? ' · стрічка під\'єднана' : ' · проклади стрічку'}`
                                     : mineV
-                                      ? `⛏️ ${mineV.ready}/${mineV.cap}${mineV.belt ? ` · ${mineV.belt}` : ' · тапни, щоб забрати, або підведи стрічку'}`
+                                      ? `⛏️ ${mineV.ready}/${mineV.cap}${mineV.belt ? ` · ${mineV.belt}` : ' · тапни, щоб забрати, або проклади стрічку'}`
                                     : cutter
-                                      ? `${cutter.p.in} ${cutter.onTable} на столі · ${cutter.p.out} ${cutter.ready} на жолоб · ${cutter.status}`
+                                      ? `${cutter.p.in} ${cutter.onTable} на столі · ${cutter.p.out} ${cutter.ready} готово · ${cutter.status}`
                                       : spotHint(catalog, home.levels, chestOpen, spot.id)}
                           </p>
                         )}
@@ -2007,12 +2070,17 @@ function WireBar({ tool, setTool, placing, liveGen, cables, stock, power, loose,
   )
 }
 
-/** Панель конвеєра над будовою: інструменти, дошки в рюкзаку, скільки стрічки й ліній до скринь. */
+/** Українська множина: 1 лінія, 2–4 лінії, 5+ ліній (11–14 — як 5+). */
+const plural = (n, one, few, many) => (n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many)
+
+/** Панель конвеєра над будовою: інструменти, дошки в рюкзаку, скільки стрічки й ліній, що везуть / стоять. */
 function BeltBar({ tool, setTool, placing, belts, planks, cost }) {
   const meters = belts?.cells?.length ?? 0
-  const lines = belts?.lines ?? []
-  const working = lines.filter((l) => l.sink).length
-  const broken = lines.length - working
+  // Лінія — стрічка від будівлі-джерела до кінця; везе, лише якщо в кінці приймач. Стрічка, що йде вздовж
+  // будівлі, має кілька входів (кожна клітинка поруч) — це одна лінія: рахуємо за останньою клітинкою.
+  const lineEnds = (pred) => new Set((belts?.paths ?? []).filter((p) => p.srcs?.length && pred(p)).map((p) => String(p.cells.at(-1)))).size
+  const working = lineEnds((p) => p.end === 'sink')
+  const broken = lineEnds((p) => p.end !== 'sink')
   return (
     <div className="mb-2 flex flex-col gap-1.5">
       <div className="flex items-center gap-1.5">
@@ -2030,15 +2098,15 @@ function BeltBar({ tool, setTool, placing, belts, planks, cost }) {
         <span>
           стрічка {meters} м · 🪵{cost} за метр
         </span>
-        {working > 0 && <span className="text-[#9cf59a]">· {working} везе в скриню</span>}
-        {broken > 0 && <span className="text-[#ffb3a6]">· {broken} без скрині</span>}
+        {working > 0 && <span className="text-[#9cf59a]">· {working} {plural(working, 'лінія везе', 'лінії везуть', 'ліній везуть')}</span>}
+        {broken > 0 && <span className="text-[#ffb3a6]">· {broken} {plural(broken, 'нікуди не веде', 'нікуди не ведуть', 'нікуди не ведуть')}</span>}
       </div>
     </div>
   )
 }
 
 /** Що робити далі зі стрічкою — рядок підказки й кнопок (на місці звичайного рядка будови). */
-function BeltStep({ tool, start, end, route, sel, planks, cost, hasSource, hasCrate, busy, onLay, onCut, onCancel }) {
+function BeltStep({ tool, start, end, route, outcome, sel, planks, cost, hasSource, hasSink, busy, onLay, onCut, onCancel }) {
   const cancel = (
     <PxButton size="sm" variant="paper" onClick={onCancel} aria-label="Скасувати">
       ✕
@@ -2065,20 +2133,12 @@ function BeltStep({ tool, start, end, route, sel, planks, cost, hasSource, hasCr
   if (route) {
     const need = route.fresh.length * cost
     const short = need > planks
-    const sub = short
-      ? `Треба 🪵 ${need}, є ${planks} — дошки на верстаті`
-      : route.fresh.length
-        ? `Нових ${route.fresh.length} м · 🪵 ${need}${route.turned ? ` · розверне ${route.turned}` : ''}`
-        : route.turned
-          ? `Розверне ${route.turned} м — даром`
-          : 'Уже лежить так'
+    const price = route.fresh.length ? `Нових ${route.fresh.length} м · 🪵 ${need}${route.turned ? ` · розверне ${route.turned}` : ''}` : route.turned ? `Розверне ${route.turned} м — даром` : 'Уже лежить так'
+    const sub = short ? `Треба 🪵 ${need}, є ${planks} — дошки на верстаті` : outcome && !outcome.ok ? `${outcome.text.replace(/^🛤 /, '⚠ ')} · ${price}` : price
+    const where = end?.machine ? `До ${SINK_OF[end.kind] ?? 'будівлі'}` : end?.belt ? 'Влитися в стрічку' : 'Стрічка'
     return (
       <>
-        {text(
-          end?.crate ? `${end.kind === CUTTER_KIND ? 'До рибообробні' : end.kind === CRUSHER_KIND ? 'До каменедробарки' : 'До скрині'} · ${route.cells.length} м` : `Стрічка · ${route.cells.length} м`,
-          sub,
-          short ? 'text-[#ffb3a6]' : 'text-[#b6f29a]'
-        )}
+        {text(`${where} · ${route.cells.length} м`, sub, short || (outcome && !outcome.ok) ? 'text-[#ffb3a6]' : 'text-[#b6f29a]')}
         <PxButton size="sm" variant="green" disabled={busy || short} onClick={onLay}>
           ✓ Прокласти
         </PxButton>
@@ -2089,13 +2149,18 @@ function BeltStep({ tool, start, end, route, sel, planks, cost, hasSource, hasCr
   if (start) {
     return (
       <>
-        {text('Тепер торкнись, куди везти', hasCrate ? 'Торкнись скрині 📦, рибообробні 🔪 чи каменедробарки ⚒️ — стрічка заїде просто в неї. Стрілки — від початку до кінця.' : 'Скрині ще немає — постав її тут же, у 🛤 Конвеєр.')}
+        {text(
+          'Тепер торкнись, куди везти',
+          hasSink
+            ? 'Скриня 📦, рибообробня 🔪 чи дробарка ⚒️ — стрічка заїде в неї. Або наявна стрічка — влитися, чи клітинка — вести частинами.'
+            : 'Скрині ще немає — постав її тут же, у 🛤 Конвеєр. А поки можна вести стрічку до клітинки.'
+        )}
         {cancel}
       </>
     )
   }
-  if (!hasSource) return text('Спершу постав рибальську хату 🛖 чи шахту ⛏️', 'Їхній жолоб — початок стрічки: звідти поїде риба чи камінь.')
-  return text('🛤 Торкнись хати, шахти чи рибообробні — звідки везти', 'Стрічка почнеться від їхнього жолоба (жовтий квадрат). Мапу рухай пальцем.')
+  if (!hasSource) return text('Спершу постав шахту ⛏️ чи рибальську хату 🛖', 'Від них стрічка повезе камінь чи рибу — з будь-якого боку будівлі.')
+  return text('🛤 Торкнись шахти, хати чи обробника — звідки везти', 'Стрічка вийде з будь-якого боку будівлі. Червоний ✕ — кінець стрічки: торкнись, щоб продовжити.')
 }
 
 /** Що робити далі з кабелем — рядок підказки й кнопок (на місці звичайного рядка будови). */
@@ -2550,11 +2615,11 @@ function spotHint(catalog, levels, chestOpen, id) {
   if (actOf(id) === 'e_bench') return 'Пластини, ізольований дріт і сонячні панелі'
   if (actOf(id) === 'tree') return 'Росте саме — згодом стане деревом'
   if (actOf(id) === 'rubber') return 'Каучукове дерево — 3 каучуку щогодини'
-  if (actOf(id) === 'mine') return 'Сама добуває камінь — тапни, щоб забрати, або підведи конвеєр від жолоба'
+  if (actOf(id) === 'mine') return 'Сама добуває камінь — тапни, щоб забрати, або проклади від неї конвеєр'
   if (actOf(id) === 'net') return 'Сама ловить дари моря; дрібниці на березі поруч — тапай і збирай'
   if (actOf(id) === 'fishhut') return 'Сама ловить рибу, поки є струм'
-  if (actOf(id) === 'cutter') return 'Розбирає рибу зі стрічки за струм — нутрощі їдуть стрічкою до скрині'
-  if (actOf(id) === 'crusher') return 'Дробить камінь із шахти за струм — скло, брухт, монети й кварц їдуть стрічкою до скрині'
+  if (actOf(id) === 'cutter') return 'Розбирає рибу зі стрічки за струм — що вийшло, їде стрічкою далі або чекає тапу'
+  if (actOf(id) === 'crusher') return 'Дробить камінь із шахти за струм — скло, брухт, монети й кварц їдуть стрічкою далі або чекають тапу'
   if (actOf(id) === 'bed') return 'Перина й вишита ковдра'
   if (actOf(id) === 'stove') return 'Готують рибу — у рюкзаку'
   if (actOf(id) === 'shelf') return 'Щоденник: Думосвіт, Літописець, Арки'

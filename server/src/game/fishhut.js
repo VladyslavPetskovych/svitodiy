@@ -7,6 +7,7 @@ import { FISH_HUT, HUT_MAX_LEVEL, hutCap, hutCount, hutLevel } from "./fishhut-d
 import { homeOwner } from "./household.js";
 import { decoKey } from "./keys.js";
 import { batteryCap, networksOf } from "./power.js";
+import { settleBeltsLocked } from "./belts.js";
 
 /**
  * Рибальська хата (лише Mini App): стоїть на березі чи помості біля води й сама ловить рибу,
@@ -167,6 +168,8 @@ async function withHut(userId, hutId, fn) {
       const deco = await settleLocked(owner, await getDecor(userId), cells, now);
       if (!deco.some((d) => d.id === hutId && d.k === FISH_HUT.kind)) throw new GameError(404, "not_found", "Тут немає рибальської хати.");
       await fishLocked(owner, deco, cells, now);
+      // Конвеєр докручується до зараз: тапом береш те, що стрічка ще не повезла.
+      await settleBeltsLocked(owner, userId, now);
       return fn(owner);
     },
     { wait: true }
@@ -207,7 +210,6 @@ export function fishHutCatalog() {
     kind: FISH_HUT.kind,
     energy: FISH_HUT.energy,
     levels: FISH_HUT.levels.map((l) => ({ cap: l.cap, everyMin: l.everyMs / 60_000, cost: l.cost ?? null })),
-    port: FISH_HUT.port,
     fish: Object.keys(DEEP),
   };
 }

@@ -14,7 +14,7 @@ const DOG_SHEETS = { dog: rudkoMeta, sirko: sirkoMeta }
 import { beamTexture, blobTexture, bubbleTexture, createParticles, crispPixels, crispTexture, dropHeight, glowTexture, popScale, textTexture, waterMaterial } from './fx.js'
 import { geometry } from './grid.js'
 import { flowDistance, routeWire as findRoute, segmentAt } from './wires.js'
-import { DIRS as BELT_DIRS, drawBeltCell, drawBeltItem, itemTint, lineAt, pointAt, travelMs, withDirs } from './belts.js'
+import { DIRS as BELT_DIRS, drawBeltCell, drawBeltItem, findBeltRoute, itemTint, pointAt, traceBelt, tripsAt } from './belts.js'
 import { WIND, windWatts } from '../wind.js'
 import { GENERATORS, genWatts } from '../generators.js'
 import { FLOOR, HOME_MAP, HOME_START, WALL_H, homePlacements } from './home.js'
@@ -879,8 +879,8 @@ export function createWalk(canvas, assets, cb) {
   scene3.add(gridMesh)
 
   /* ───── Конвеєр: стрічки й речі на них — пласкою канвою на землі, 1 px канви = 1 px арту (walk/belts.js) ───── */
-  const NO_BELTS = { cells: [], lines: [], gapMs: 2000, speed: 2.5, at: 0 }
-  /** Стрічки острова з сервера (server/src/game/belts.js → beltsView). */
+  const NO_BELTS = { cells: [], paths: [], trips: [], ev: [], m: {}, gapMs: 2000, speed: 2.5, at: 0, until: 0 }
+  /** Стрічки острова з сервера (server/src/game/belts.js → forecast): клітинки, шляхи й розклад руху. */
   let belts = NO_BELTS
   /** Серверний час мінус Date.now(): розклад стрічок — за серверним годинником. */
   let beltClock = 0
@@ -894,8 +894,8 @@ export function createWalk(canvas, assets, cb) {
   beltMesh.visible = false
   scene3.add(beltMesh)
   let beltDrawnAt = -1
-  /** Речі, що їхали минулого кадру (src:t) — котра зникла, та доїхала: скриня підстрибує. */
-  let beltMoving = new Set()
+  /** Серверний час минулого кадру стрічок — що доїхало між кадрами, від того приймач підстрибує. */
+  let beltPrevT = 0
 
   function makeFootprint() {
     const fill = new THREE.Mesh(unitPlane, new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false }))
@@ -1377,9 +1377,7 @@ export function createWalk(canvas, assets, cb) {
         joints: n.cells.filter(([x, y]) => degree(x, y) >= 3),
       }
     })
-    // Гнізда для конвеєра (жолоб рибальської хати): px на мапі й куди дивиться вихід.
-    const ports = list.filter((p) => p.uid && DECO_GEOM[p.kind]?.port).map((p) => ({ x: p.x + DECO_GEOM[p.kind].port.dx, y: p.y + DECO_GEOM[p.kind].port.dy }))
-    wireCache = { cables, list, has, devices, nets, netOf, ports }
+    wireCache = { cables, list, has, devices, nets, netOf }
     return wireCache
   }
 
@@ -1391,41 +1389,48 @@ export function createWalk(canvas, assets, cb) {
       for (let cx = Math.floor(x / CELL); cx <= Math.floor((x + w - 1) / CELL); cx++) out.push([cx, cy])
     return out
   }
-  /** Клітинка жолоба джерела (рибальська хата, шахта) — та сама, що рахує сервер (belts.js → portCell). */
-  const portCellOf = (p) => {
-    const port = DECO_GEOM[p.kind]?.port
-    return port ? [Math.floor((p.x + port.dx) / CELL), Math.floor((p.y + port.dy) / CELL)] : null
+  /** Роль будівлі в конвеєрі (DECO_GEOM[].belt): { src, sink } або null. */
+  const beltRole = (kind) => {
+    const b = DECO_GEOM[kind]?.belt
+    return b ? { src: b === 'src' || b === 'both', sink: b === 'sink' || b === 'both' } : null
   }
 
-  /** Стрічки: напрямок кожної клітинки, з якими сторонами вона з'єднана, межі канви. Рахуємо, лише коли змінились стрічки чи острів. */
+  /**
+   * Стрічки: напрямок кожної клітинки, будівлі конвеєра під клітинками, з якими сторонами клітинка з'єднана,
+   * кінці, що нікуди не ведуть, і межі канви. Рахуємо, лише коли змінились стрічки чи острів.
+   */
   let beltCache = null
   function beltData() {
     if (beltCache?.belts === belts && beltCache.list === list) return beltCache
     const dir = new Map(belts.cells.map(([x, y, d]) => [cellKey(x, y), d]))
-    const crate = new Map()
-    // Приймачі: скрині й рибообробні (DECO_GEOM[].sink) — стрічка, що впирається в їхні «ніжки», закінчується тут.
-    for (const p of list) if (p.uid && DECO_GEOM[p.kind]?.sink) for (const [x, y] of footCellsOf(p)) crate.set(cellKey(x, y), p.uid)
-    /** Клітинка жолоба → бік, з якого стоїть саме джерело (там стрічка теж «відкрита»). */
-    const portSide = new Map()
-    const ports = []
+    /** Клітинка під будівлею конвеєра → { uid, kind, src, sink, cells }. */
+    const machine = new Map()
+    const machines = []
     for (const p of list) {
-      const c = p.uid && portCellOf(p)
-      if (!c) continue
-      portSide.set(cellKey(...c), DECO_GEOM[p.kind].port.dx > 0 ? 2 : 0)
-      ports.push({ cell: c, uid: p.uid })
+      const role = p.uid && beltRole(p.kind)
+      if (!role) continue
+      const m = { uid: p.uid, kind: p.kind, ...role, cells: footCellsOf(p) }
+      machines.push(m)
+      for (const [x, y] of m.cells) machine.set(cellKey(x, y), m)
     }
+    const machineAt = (x, y) => machine.get(cellKey(x, y)) ?? null
     const open = new Map()
+    /** Кінці стрічок, що нікуди не ведуть, і ті, що впираються в будівлю, яка не бере. */
+    const ends = []
     for (const [x, y, d] of belts.cells) {
       const o = new Set()
       const [dx, dy] = BELT_DIRS[d]
-      const next = cellKey(x + dx, y + dy)
-      if (dir.has(next) || crate.has(next)) o.add(d)
+      const ahead = machineAt(x + dx, y + dy)
+      if (dir.has(cellKey(x + dx, y + dy)) && !ahead) o.add(d)
+      else if (ahead?.sink) o.add(d)
+      else ends.push({ cell: [x, y], d, blocked: !!ahead })
       for (let side = 0; side < 4; side++) {
         const [sx, sy] = BELT_DIRS[side]
         if (dir.get(cellKey(x + sx, y + sy)) === (side + 2) % 4) o.add(side)
+        // Будівля-джерело поруч, а стрілка не в неї — це її вихід: стрічка «виходить» із будівлі.
+        const m = machineAt(x + sx, y + sy)
+        if (m?.src && side !== d) o.add(side)
       }
-      const ps = portSide.get(cellKey(x, y))
-      if (ps !== undefined) o.add(ps)
       open.set(cellKey(x, y), o)
     }
     // Межі канви: усі стрічки й клітинка довкола (риба заїжджає в скриню).
@@ -1444,7 +1449,7 @@ export function createWalk(canvas, assets, cb) {
       frame = { x: x0 * CELL, y: y0 * CELL, w: (x1 - x0) * CELL, h: (y1 - y0) * CELL }
     }
     const prev = beltCache?.frame
-    beltCache = { belts, list, dir, open, crate, ports, frame }
+    beltCache = { belts, list, dir, open, machine, machines, machineAt, ends, frame }
     if (frame && (!prev || prev.x !== frame.x || prev.y !== frame.y || prev.w !== frame.w || prev.h !== frame.h)) {
       beltCanvas.width = frame.w
       beltCanvas.height = frame.h
@@ -1479,27 +1484,25 @@ export function createWalk(canvas, assets, cb) {
     const phase = (((T / 1000) * belts.speed * CELL) / 4) % 1
     for (const [x, y, d] of belts.cells) drawBeltCell(g, x, y, d, B.open.get(cellKey(x, y)), phase)
     const dirAt = (x, y) => B.dir.get(cellKey(x, y))
-    const moving = new Set()
-    for (const line of belts.lines) {
-      const { moving: on } = lineAt(line, T, belts)
-      for (const m of on) {
-        const p = pointAt(line, dirAt, m.s)
-        const it = beltItems[m.id]
-        drawBeltItem(g, p.x, p.y, p.d, it?.kind === 'fish', itemTint(it?.image, it?.kind === 'fish' ? [150, 175, 195] : [140, 140, 140]))
-        moving.add(`${line.src}:${m.t}`)
-      }
-      // Доїхала до скрині — скриня підстрибує, з неї пилок.
-      if (!line.sink) continue
-      const travel = travelMs(line, belts.speed)
-      for (const key of beltMoving) {
-        if (!key.startsWith(line.src + ':') || moving.has(key)) continue
-        if (T - Number(key.slice(line.src.length + 1)) < travel) continue
-        juice.set(line.sink, { t0: t, power: 0.3, drop: 0 })
-        const crate = list.find((q) => q.uid === line.sink)
-        if (crate) particles.dust(crate.x, crate.y - 10, 3, 0.4, [1, 0.9, 0.6])
+    for (const m of tripsAt(belts, T)) {
+      const path = belts.paths[m.p]
+      if (!path) continue
+      const p = pointAt(path.cells, dirAt, m.s)
+      const it = beltItems[m.id]
+      drawBeltItem(g, p.x, p.y, p.d, it?.kind === 'fish', itemTint(it?.image, it?.kind === 'fish' ? [150, 175, 195] : [140, 140, 140]))
+    }
+    // Доїхало між кадрами — приймач підстрибує, з нього пилок.
+    if (beltPrevT && T > beltPrevT) {
+      for (const [p, , , arr] of belts.trips) {
+        if (arr <= beltPrevT || arr > T) continue
+        const sink = belts.paths[p]?.sink
+        const q = sink && list.find((x) => x.uid === sink)
+        if (!q) continue
+        juice.set(sink, { t0: t, power: 0.3, drop: 0 })
+        particles.dust(q.x, q.y - 10, 3, 0.4, [1, 0.9, 0.6])
       }
     }
-    beltMoving = moving
+    beltPrevT = T
     beltTex.needsUpdate = true
   }
 
@@ -1511,7 +1514,7 @@ export function createWalk(canvas, assets, cb) {
     return busy
   }
 
-  /** Сітка в режимі конвеєра: де можна класти, жолоби, маршрут зі стрілками й ділянка на зняття. */
+  /** Сітка в режимі конвеєра: де можна класти, будівлі конвеєра, кінці, що нікуди не ведуть, маршрут і ділянка на зняття. */
   function drawBeltGrid(ctx) {
     const B = beltData()
     const ground = wireGround()
@@ -1525,23 +1528,50 @@ export function createWalk(canvas, assets, cb) {
       ctx.fillRect(x, y, CELL, 0.5)
       ctx.fillRect(x, y, 0.5, CELL)
     }
-    // Жолоби джерел: пунктирний квадрат блимає — «стрічку починай тут».
-    ctx.setLineDash([2, 2])
-    ctx.lineWidth = 1
-    for (const p of B.ports) {
-      const on = B.dir.has(cellKey(...p.cell))
-      ctx.strokeStyle = on ? '#8dff9c' : '#ffd27a'
-      ctx.globalAlpha = on ? 0.7 : 0.6 + Math.sin(t * 3) * 0.3
-      ctx.strokeRect(p.cell[0] * CELL + 0.5, p.cell[1] * CELL + 0.5, CELL - 1, CELL - 1)
+    // Будівлі конвеєра: джерела — жовта пунктирна рамка (стрічку починай з будь-якого боку),
+    // приймачі — помаранчева заливка (сюди стрілка має дивитися). Обробник — і те, і те.
+    const pulse = 0.6 + Math.sin(t * 3) * 0.3
+    for (const m of B.machines) {
+      let x0 = Infinity
+      let y0 = Infinity
+      let x1 = -Infinity
+      let y1 = -Infinity
+      for (const [x, y] of m.cells) {
+        x0 = Math.min(x0, x)
+        y0 = Math.min(y0, y)
+        x1 = Math.max(x1, x)
+        y1 = Math.max(y1, y)
+      }
+      if (m.sink) {
+        ctx.fillStyle = 'rgba(255, 170, 80, 0.2)'
+        ctx.fillRect(x0 * CELL, y0 * CELL, (x1 - x0 + 1) * CELL, (y1 - y0 + 1) * CELL)
+      }
+      if (m.src) {
+        ctx.setLineDash([2, 2])
+        ctx.strokeStyle = '#ffd27a'
+        ctx.globalAlpha = pulse
+        ctx.lineWidth = 1
+        ctx.strokeRect(x0 * CELL - 0.5, y0 * CELL - 0.5, (x1 - x0 + 1) * CELL + 1, (y1 - y0 + 1) * CELL + 1)
+        ctx.setLineDash([])
+        ctx.globalAlpha = 1
+      }
     }
-    ctx.setLineDash([])
+    // Кінці, що нікуди не ведуть: червоний хрестик блимає там, куди дивиться стрілка.
+    ctx.strokeStyle = '#ff5a46'
+    ctx.lineWidth = 1.2
+    ctx.globalAlpha = 0.55 + Math.sin(t * 5) * 0.35
+    for (const e of B.ends) {
+      const [dx, dy] = BELT_DIRS[e.d]
+      const cx = mid(e.cell[0] + dx)
+      const cy = mid(e.cell[1] + dy)
+      ctx.beginPath()
+      ctx.moveTo(cx - 2.2, cy - 2.2)
+      ctx.lineTo(cx + 2.2, cy + 2.2)
+      ctx.moveTo(cx + 2.2, cy - 2.2)
+      ctx.lineTo(cx - 2.2, cy + 2.2)
+      ctx.stroke()
+    }
     ctx.globalAlpha = 1
-    // Скрині: де стрічка закінчується.
-    for (const [k] of B.crate) {
-      const [x, y] = k.split(',').map(Number)
-      ctx.fillStyle = 'rgba(255, 210, 122, 0.16)'
-      ctx.fillRect(x * CELL, y * CELL, CELL, CELL)
-    }
     const { start, route, sel } = wireView
     if (sel?.length) {
       ctx.fillStyle = 'rgba(255, 90, 70, 0.45)'
@@ -1559,11 +1589,19 @@ export function createWalk(canvas, assets, cb) {
         ctx.strokeRect(x * CELL + 0.3, y * CELL + 0.3, CELL - 0.6, CELL - 0.6)
       }
     }
-    if (start) {
+    // Початок: будівля — її рамка світиться зеленим; клітинка — зелене коло.
+    if (start?.machine) {
+      const m = B.machines.find((q) => q.uid === start.machine)
+      if (m) {
+        ctx.strokeStyle = '#8dff9c'
+        ctx.lineWidth = 1.4
+        for (const [x, y] of m.cells) ctx.strokeRect(x * CELL + 0.7, y * CELL + 0.7, CELL - 1.4, CELL - 1.4)
+      }
+    } else if (start?.cell) {
       ctx.strokeStyle = '#8dff9c'
       ctx.lineWidth = 1.4
       ctx.beginPath()
-      ctx.arc(mid(start[0]), mid(start[1]), 4.6 + Math.sin(t * 6) * 0.8, 0, Math.PI * 2)
+      ctx.arc(mid(start.cell[0]), mid(start.cell[1]), 4.6 + Math.sin(t * 6) * 0.8, 0, Math.PI * 2)
       ctx.stroke()
     }
   }
@@ -1661,22 +1699,6 @@ export function createWalk(canvas, assets, cb) {
         }
       }
     }
-    ctx.globalAlpha = 1
-
-    // Гнізда для конвеєра: пунктирний квадрат і стрілка «звідси поїде» — щоб було видно, куди його під'єднають.
-    ctx.setLineDash([2, 2])
-    for (const p of W.ports) {
-      ctx.strokeStyle = '#ffd27a'
-      ctx.lineWidth = 1.2
-      ctx.globalAlpha = 0.6 + Math.sin(t * 3) * 0.3
-      ctx.strokeRect(p.x - 4, p.y - 4, 8, 8)
-      ctx.beginPath()
-      ctx.moveTo(p.x + 6, p.y - 3)
-      ctx.lineTo(p.x + 10, p.y)
-      ctx.lineTo(p.x + 6, p.y + 3)
-      ctx.stroke()
-    }
-    ctx.setLineDash([])
     ctx.globalAlpha = 1
 
     // Ділянка, яку знімаємо: червона, «мурахи» біжать.
@@ -2309,6 +2331,11 @@ export function createWalk(canvas, assets, cb) {
       for (const b of floorish) for (const c of geo.cellsOf(b)) if (c >= 0) busy[c] = 1
     }
     if (cells.some((c) => busy[c])) return { ok: false, reason: tree ? 'Спершу розчисть місце' : 'Місце зайняте' }
+    // Стрічка конвеєра лежить на землі: будівлю на неї не поставиш (підлогу й помост — можна).
+    if (!g.floor && !g.platform && belts.cells.length) {
+      const mine = new Set(cells)
+      if (belts.cells.some(([x, y]) => mine.has(geo.idx(x, y)))) return { ok: false, reason: 'Тут лежить стрічка — спершу зніми її (🛤 Конвеєр → ✂)' }
+    }
     if (!g.floor) {
       const test = walkGrid(atlas.walk, [...others, { blocks: [fp] }], geo.pad)
       const me = geo.cellOf(body.x, body.y)
@@ -2572,15 +2599,14 @@ export function createWalk(canvas, assets, cb) {
       return
     }
     if (mode === 'belt') {
-      // Тап: клітинка під пальцем; у хату чи шахту — клітинка її жолоба; у скриню — сама скриня (туди веде стрічка).
-      // Рибообробня — і те, і те: з неї починають (жолоб), у неї ж і закінчують стрічку з рибою.
+      // Тап: клітинка під пальцем, а якщо влучили в будівлю конвеєра — сама будівля (стрічка почнеться
+      // з будь-якого її боку чи заїде в неї). Що там — стрічка, кінець стрічки, вільна земля — знає IslandWalk.
       if (!held.moved) {
         const it = held.p.item?.p
         const g = held.p.ground
-        const port = it?.uid ? portCellOf(it) : null
-        const crate = it?.uid && DECO_GEOM[it.kind]?.sink ? it.uid : null
-        const cell = port ?? (g ? [Math.floor(g.x / CELL), Math.floor(g.y / CELL)] : null)
-        cb.onWire?.({ x: g?.x, y: g?.y, cell, source: port ? it.uid : null, crate, crateKind: crate ? it.kind : null })
+        const role = it?.uid ? beltRole(it.kind) : null
+        const cell = g ? [Math.floor(g.x / CELL), Math.floor(g.y / CELL)] : null
+        cb.onWire?.({ x: g?.x, y: g?.y, cell, machine: role ? { uid: it.uid, kind: it.kind, ...role } : null })
       }
       held = null
       return
@@ -3135,44 +3161,88 @@ export function createWalk(canvas, assets, cb) {
       return { cells: r.cells.map(back), fresh: r.fresh.map(back) }
     },
     /**
-     * Маршрут стрічки від клітинки до клітинки чи до скрині ({ crate: uid }): сушею й помостами, в обхід усього,
-     * що стоїть. Повертає { cells: [[cx, cy, напрямок]], fresh, turned } — нові клітинки (за них платиш)
-     * і скільки вже покладених розвернеться. null — не дотягнутись.
+     * Маршрут нової стрічки. from — { machine: uid } (з будь-якого боку будівлі-джерела) або { cell } (вільна клітинка
+     * чи кінець наявної стрічки — тоді її стрілку повернемо в маршрут). to — { machine: uid } (заїхати в приймач),
+     * { cell } наявної стрічки (влитися в неї) або вільної клітинки (вільний кінець).
+     * Уже покладену стрічку маршрут не перетинає й не розвертає — інакше зламав би інші лінії.
+     * Повертає { cells: [[cx, cy, напрямок]], fresh, turned, result } — result: куди поїде після прокладання
+     * ({ end: 'sink'|'open'|'blocked'|'loop'|'self', sink: { uid, kind } }); або { error } — чому не вийде.
      */
     routeBelt(from, to) {
       const B = beltData()
       const ground = wireGround()
-      const { x0, y0, x1, y1 } = wireGroundCache.box
       const g = SCENES.island.geo
       const busy = beltBusy()
-      let goal = to
-      if (to?.crate) {
-        const p = list.find((q) => q.uid === to.crate)
-        if (!p) return null
-        // Заїжджаємо в найближчу до початку клітинку скрині.
-        const dist = (c) => Math.abs(c[0] - from[0]) + Math.abs(c[1] - from[1])
-        goal = footCellsOf(p).reduce((a, c) => (dist(c) < dist(a) ? c : a))
-      }
       const free = (X, Y) => {
-        if (to?.crate && X === goal[0] && Y === goal[1]) return true
+        if (B.dir.has(cellKey(X, Y)) || B.machine.has(cellKey(X, Y))) return false
         const i = g.idx(X, Y)
-        return ground[i] === 1 && (!busy.has(i) || B.dir.has(cellKey(X, Y)))
+        return i >= 0 && ground[i] === 1 && !busy.has(i)
       }
-      const r = findRoute([from[0] - x0, from[1] - y0], [goal[0] - x0, goal[1] - y0], {
-        cols: x1 - x0 + 1,
-        rows: y1 - y0 + 1,
-        land: (x, y) => free(x + x0, y + y0),
-        has: (x, y) => B.dir.has(cellKey(x + x0, y + y0)),
-      })
-      if (!r) return null
-      const cells = r.cells.map(([x, y]) => [x + x0, y + y0])
-      const after = to?.crate ? cells.pop() : null
-      if (!cells.length) return null
-      const dirs = withDirs(cells, after)
+      const around = (cells) => {
+        const own = new Set(cells.map(([x, y]) => cellKey(x, y)))
+        const out = []
+        for (const [x, y] of cells)
+          for (let d = 0; d < 4; d++) {
+            const nx = x + BELT_DIRS[d][0]
+            const ny = y + BELT_DIRS[d][1]
+            if (!own.has(cellKey(nx, ny))) out.push([nx, ny, (d + 2) % 4])
+          }
+        return out
+      }
+      // Звідки.
+      let starts = []
+      let src = null
+      let tail = null
+      if (from?.machine) {
+        src = B.machines.find((m) => m.uid === from.machine)
+        if (!src) return { error: 'Цієї будівлі вже нема' }
+        starts = around(src.cells).filter(([x, y]) => free(x, y)).map(([x, y]) => [x, y])
+        if (!starts.length) return { error: 'Довкола будівлі нема вільного місця для стрічки' }
+      } else if (from?.cell) {
+        const [x, y] = from.cell
+        if (B.dir.has(cellKey(x, y))) {
+          // Наявна стрічка: продовжуємо лише з кінця, що нікуди не веде.
+          if (!B.ends.some((e) => e.cell[0] === x && e.cell[1] === y)) return { error: 'Продовжити можна лише з кінця стрічки (червоний хрестик)' }
+          tail = [x, y]
+        } else if (!free(x, y)) return { error: 'Стрічка лягає на сушу чи поміст, в обхід будівель' }
+        starts = [[x, y]]
+      } else return null
+      // Куди.
+      const goals = new Map()
+      let dst = null
+      if (to?.machine) {
+        dst = B.machines.find((m) => m.uid === to.machine)
+        if (!dst?.sink) return { error: 'Ця будівля нічого не бере зі стрічки' }
+        if (src && dst.uid === src.uid) return { error: 'Стрічка з будівлі в неї ж — нікуди не поїде' }
+        for (const [x, y, d] of around(dst.cells)) if (free(x, y) || (tail && x === tail[0] && y === tail[1])) goals.set(cellKey(x, y), d)
+      } else if (to?.cell) {
+        const [x, y] = to.cell
+        if (B.dir.has(cellKey(x, y))) {
+          // Влитися в наявну стрічку: остання нова клітинка дивиться в неї.
+          for (let d = 0; d < 4; d++) {
+            const nx = x - BELT_DIRS[d][0]
+            const ny = y - BELT_DIRS[d][1]
+            if (free(nx, ny) || (tail && nx === tail[0] && ny === tail[1])) goals.set(cellKey(nx, ny), d)
+          }
+        } else if (free(x, y)) goals.set(cellKey(x, y), null)
+        else return { error: 'Туди стрічку не покласти — лише суша чи поміст, в обхід будівель' }
+      } else return null
+      if (!goals.size) return { error: 'Біля цілі нема вільного місця для стрічки' }
+      const isFree = (X, Y) => free(X, Y) || (tail && X === tail[0] && Y === tail[1])
+      const cells = findBeltRoute({ starts, goals, free: isFree })
+      if (!cells) return { error: 'Туди стрічка не дотягнеться — лише сушею чи помостом, в обхід будівель і інших стрічок' }
+      // Куди поїде після прокладання (та сама логіка, що на сервері — belt-sim.js).
+      const dir = new Map(B.dir)
+      for (const [x, y, d] of cells) dir.set(cellKey(x, y), d)
+      const tr = traceBelt(cells[0], dir, (X, Y) => B.machine.get(cellKey(X, Y)) ?? null)
+      let end = tr.end
+      if (tr.sink && src && tr.sink.uid === src.uid) end = 'self'
+      // Стрічка, що починається з кінця наявної, — чиї речі нею поїдуть: з тієї лінії, що веде до кінця.
       return {
-        cells: dirs,
-        fresh: dirs.filter(([x, y]) => !B.dir.has(cellKey(x, y))),
-        turned: dirs.filter(([x, y, d]) => B.dir.has(cellKey(x, y)) && B.dir.get(cellKey(x, y)) !== d).length,
+        cells,
+        fresh: cells.filter(([x, y]) => !B.dir.has(cellKey(x, y))),
+        turned: cells.filter(([x, y, d]) => B.dir.has(cellKey(x, y)) && B.dir.get(cellKey(x, y)) !== d).length,
+        result: { end, sink: tr.sink ? { uid: tr.sink.uid, kind: tr.sink.kind } : null },
       }
     },
     /** Ділянка стрічки під клітинкою (прямий відрізок до повороту чи розгалуження). */
@@ -3180,11 +3250,13 @@ export function createWalk(canvas, assets, cb) {
       const B = beltData()
       return segmentAt(cell, (x, y) => B.dir.has(cellKey(x, y)))
     },
-    /** Чи можна почати стрічку з цієї клітинки (суша чи поміст, не під будівлею, або вже стрічка). */
-    beltGround(cell) {
+    /** Що під клітинкою в режимі конвеєра: 'belt' (і чи це кінець, що нікуди не веде), 'free' чи null. */
+    beltAt(cell) {
       const B = beltData()
+      const k = cellKey(cell[0], cell[1])
+      if (B.dir.has(k)) return { kind: 'belt', end: B.ends.some((e) => e.cell[0] === cell[0] && e.cell[1] === cell[1]) }
       const i = SCENES.island.geo.idx(cell[0], cell[1])
-      return B.dir.has(cellKey(...cell)) || (wireGround()[i] === 1 && !beltBusy().has(i))
+      return i >= 0 && wireGround()[i] === 1 && !beltBusy().has(i) && !B.machine.has(k) ? { kind: 'free' } : null
     },
     /** Ділянка кабелю під клітинкою (між розгалуженнями) — щоб зняти гілку одним тапом. */
     wireSegment(cell) {
@@ -3416,7 +3488,7 @@ export function createWalk(canvas, assets, cb) {
       const dogsInfo = Object.fromEntries(
         dogs.map((d) => [d.id, { x: d.body.x, y: d.body.y, state: d.state, mode: d.mode, scene: d.sceneId, visible: d.visible, dist: dogDist(d) }])
       )
-      return { player: { x: body.x, y: body.y }, hero: { x: hero.x, y: hero.y, dir: hero.dir, moving: hero.moving, my: heroMesh.position.y }, focus: { ...rig.focus }, dogs: dogsInfo, gulls: gulls.info(), peers: peers.info(), near, mode, scene: scene.id, sky: { ...skyNow, storm }, particles: particles.points.geometry.drawRange.count, decals: decals.length }
+      return { player: { x: body.x, y: body.y }, hero: { x: hero.x, y: hero.y, dir: hero.dir, moving: hero.moving, my: heroMesh.position.y }, focus: { ...rig.focus }, dogs: dogsInfo, gulls: gulls.info(), peers: peers.info(), near, mode, scene: scene.id, sky: { ...skyNow, storm }, particles: particles.points.geometry.drawRange.count, decals: decals.length, belts: { cells: belts.cells.length, trips: belts.trips.length, moving: tripsAt(belts, beltNow()).length, lag: Date.now() + beltClock - belts.at, drawn: beltMesh.visible } }
     },
     destroy() {
       renderer.setAnimationLoop(null)

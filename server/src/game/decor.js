@@ -37,10 +37,11 @@ export const DECOR = [
     name: "Шахта",
     emoji: "⛏️",
     cost: { plank: 6, log: 4, stone: 10 },
-    port: MINE.port,
-    hint: `Сама добуває камінь — по одному що ${MINE.everyMs / 1000} с, вміщає ${MINE.cap}. Тапни, щоб забрати, або підведи від жолоба праворуч конвеєр — до скрині чи в каменедробарку, що дробить камінь на скло, брухт, монети й кварц.`,
+    foot: MINE.foot,
+    belt: "src",
+    hint: `Сама добуває камінь — по одному що ${MINE.everyMs / 1000} с, вміщає ${MINE.cap}. Тапни, щоб забрати, або проклади від неї конвеєр (з будь-якого боку) — до скрині чи в каменедробарку, що дробить камінь на скло, брухт, монети й кварц.`,
   },
-  // Приймальна скриня: сюди конвеєр (belts.js) звозить рибу з хат і камінь із шахт. Тап — забрати все.
+  // Приймальна скриня: сюди конвеєр (belts.js) звозить рибу з хат, камінь із шахт і все з обробників. Тап — забрати все.
   {
     id: BELT_CRATE.kind,
     cat: "belt",
@@ -49,11 +50,12 @@ export const DECOR = [
     cost: { plank: 4, twig: 2 },
     foot: BELT_CRATE.foot,
     crate: true,
+    belt: "sink",
     cap: BELT_CRATE.cap,
-    hint: `Кінець конвеєра: стрічка звозить сюди рибу з хати й камінь із шахти. Вміщає ${BELT_CRATE.cap}, тапни — забрати все.`,
+    hint: `Кінець конвеєра: стрічка, що впирається в скриню з будь-якого боку, звозить сюди все — рибу, камінь, нутрощі й уламки. Вміщає ${BELT_CRATE.cap}, тапни — забрати все.`,
   },
-  // Рибообробня: стрічка привозить рибу з хати, тут її розбирають, а все, що було всередині, жолоб праворуч
-  // віддає далі на стрічку (до скрині). Бере лише рибу (cutter-def.js, belts.js).
+  // Рибообробня: стрічка привозить рибу з хати, тут її розбирають, а все, що було всередині, кладе на стрічку
+  // далі (до скрині) або чекає, поки заберуть тапом. Бере лише рибу (cutter-def.js, belt-sim.js).
   {
     id: FISH_CUTTER.kind,
     cat: "belt",
@@ -63,14 +65,14 @@ export const DECOR = [
     cost: { plank: 6, iron_ingot: 2, insulated_wire: 2, motor: 1 },
     foot: FISH_CUTTER.foot,
     cutter: true,
+    belt: "both",
     electric: true,
     energy: FISH_CUTTER.energy,
-    port: FISH_CUTTER.port,
     cutSec: FISH_CUTTER.cutMs / 1000,
-    hint: `Протягни кабель від акумулятора (${FISH_CUTTER.energy} Вт·год за рибу — їсть багато), підведи стрічку з рибою від хати, а від жолоба праворуч — стрічку до скрині. Кожну рибу розбирає за ${FISH_CUTTER.cutMs / 1000} с; усе, що було всередині (кістки, очі, водорості, монети, насіння…), їде далі стрічкою.`,
+    hint: `Протягни кабель від акумулятора (${FISH_CUTTER.energy} Вт·год за рибу — їсть багато) і заведи в неї стрічку з рибою від хати. Кожну рибу розбирає за ${FISH_CUTTER.cutMs / 1000} с; усе, що було всередині (кістки, очі, водорості, монети, насіння…), поїде стрічкою від неї до скрині — або забери тапом.`,
   },
-  // Каменедробарка: стрічка привозить камінь із шахти, щелепи дроблять, а що було в породі, жолоб праворуч
-  // віддає далі на стрічку (до скрині). Бере лише камінь (cutter-def.js → STONE_CRUSHER, STONE_DROPS).
+  // Каменедробарка: стрічка привозить камінь із шахти, щелепи дроблять, а що було в породі, кладе на стрічку
+  // далі (до скрині) або чекає, поки заберуть тапом. Бере лише камінь (cutter-def.js → STONE_CRUSHER, STONE_DROPS).
   {
     id: STONE_CRUSHER.kind,
     cat: "belt",
@@ -79,12 +81,12 @@ export const DECOR = [
     cost: { log: 4, stone: 10, iron_ingot: 3, insulated_wire: 2, motor: 1 },
     foot: STONE_CRUSHER.foot,
     cutter: true,
+    belt: "both",
     electric: true,
     energy: STONE_CRUSHER.energy,
-    port: STONE_CRUSHER.port,
     cutSec: STONE_CRUSHER.cutMs / 1000,
     drops: STONE_DROPS.map((e) => e.id),
-    hint: `Протягни кабель від акумулятора (${STONE_CRUSHER.energy} Вт·год за камінь), підведи стрічку від жолоба шахти, а від жолоба праворуч — стрічку до скрині. Кожен камінь дробить за ${STONE_CRUSHER.cutMs / 1000} с; що було в породі (уламки скла, брухт, старі монети, мушлі, зрідка срібло, кварц і навіть обсидіан), їде далі стрічкою.`,
+    hint: `Протягни кабель від акумулятора (${STONE_CRUSHER.energy} Вт·год за камінь) і заведи в неї стрічку від шахти. Кожен камінь дробить за ${STONE_CRUSHER.cutMs / 1000} с; що було в породі (уламки скла, брухт, старі монети, мушлі, зрідка срібло, кварц і навіть обсидіан), поїде стрічкою від неї до скрині — або забери тапом.`,
   },
   // Поміст: дощатий майданчик на воді. Ступається й на ньому ставлять усе, як на березі.
   // Кладеться у воду чи на пляж біля води, поруч із сушею або іншим помостом (checkPlatform).
@@ -170,13 +172,13 @@ export const DECOR = [
     name: "Рибальська хата",
     emoji: "🛖",
     cost: { plank: 8, log: 2, iron_ingot: 2, insulated_wire: 2, motor: 1 },
-    foot: [6, 3],
+    foot: FISH_HUT.foot,
     shoreline: true,
     hut: true,
     levels: FISH_HUT.levels.map((l) => ({ cap: l.cap, everyMin: l.everyMs / 60_000, cost: l.cost ?? null })),
     energy: FISH_HUT.energy,
-    port: FISH_HUT.port,
-    hint: `Став на березі чи помості біля води й протягни кабель від акумулятора. Ловить рибу сама — ${FISH_HUT.energy} Вт·год за рибу; вміщає ${FISH_HUT.levels[0].cap}, покращення — більше.`,
+    belt: "src",
+    hint: `Став на березі чи помості біля води й протягни кабель від акумулятора. Ловить рибу сама — ${FISH_HUT.energy} Вт·год за рибу; вміщає ${FISH_HUT.levels[0].cap}, покращення — більше. Конвеєр від хати (з будь-якого боку) повезе рибу до скрині чи рибообробні.`,
   },
   // Посаджене дерево росте само й за TREE.growMs стає справжнім деревом (server/src/game/trees.js).
   {
@@ -338,6 +340,17 @@ async function pruneBelts(userId) {
   return (await import("./belts.js")).pruneBelts(userId);
 }
 
+/**
+ * Будівлю конвеєра ставлять, переносять чи розбирають — спершу докрутити конвеєр до зараз за старим
+ * розташуванням (інакше нова скриня «наздогнала» б минуле, а розібрана — втратила б те, що вже доїхало).
+ */
+async function settleBeltsFirst(userId, kind) {
+  if (!BY_ID.get(kind)?.belt && !BY_ID.get(kind)?.platform) return;
+  const { owner } = await homeOwner(userId);
+  const [{ withEnergyLock }, { settleBeltsLocked }] = await Promise.all([import("./energy.js"), import("./belts.js")]);
+  await withEnergyLock(owner, () => settleBeltsLocked(owner, userId), { wait: true });
+}
+
 /** @returns {Promise<{ id: string, k: string, x: number, y: number, t?: number, sp?: string, c?: number, nc?: number }[]>} */
 export async function getDecor(userId) {
   const h = await getRedis().hGetAll(await key(userId));
@@ -361,11 +374,10 @@ export async function getDecor(userId) {
           ...(v.nc && { nc: v.nc }),
           ...(v.e != null && { e: v.e }),
           ...(v.k === FISH_HUT.kind && { lv: v.lv ?? 1, f: v.f ?? {}, ...(v.fc && { fc: v.fc }) }),
-          // Конвеєр (belts.js): у джерела — розклад стрічки (cv), у скрині — що в ній (f).
-          ...(v.cv && { cv: v.cv }),
+          // Конвеєр (belts.js): у скрині — що в ній (f). Розклад стрічок (cv) знає лише сервер.
           ...(v.k === BELT_CRATE.kind && { f: v.f ?? {} }),
-          // Обробник (рибообробня, каменедробарка): що на столі (in), готове (o) і коли звільнився ніж (cb) — cutter-def.js.
-          ...(isProcessor(v.k) && { in: v.in ?? [], o: v.o ?? [], ...(v.cb && { cb: v.cb }) }),
+          // Обробник (рибообробня, каменедробарка): що на столі (in), під ножем (cut) і готове (o) — cutter-def.js.
+          ...(isProcessor(v.k) && { in: v.in ?? [], o: v.o ?? [], ...(Array.isArray(v.cut) && { cut: v.cut }) }),
         });
     } catch {
       /* зіпсований запис — пропускаємо */
@@ -415,6 +427,7 @@ export async function placeDecor(userId, kind, x, y) {
     const same = (await r.hVals(k)).filter((raw) => raw.includes(`"k":"${def.id}"`)).length;
     if (same >= def.limit) throw conflict("limit", `${def.emoji} Більше ${def.limit} сіток пляж не прогодує.`);
   }
+  await settleBeltsFirst(userId, def.id);
   if (Object.keys(def.cost).length && !(await consumeResources(userId, def.cost))) {
     throw conflict("not_enough", "Не вистачає матеріалів.");
   }
@@ -437,7 +450,10 @@ export async function moveDecor(userId, id, x, y) {
   if (BY_ID.has(old.k)) checkSpot(BY_ID.get(old.k), pos.x, pos.y);
   if (BY_ID.get(old.k)?.platform) checkPlatform(BY_ID.get(old.k), pos.x, pos.y, await getDecor(userId), id);
   if (BY_ID.get(old.k)?.shoreline) checkShoreline(BY_ID.get(old.k), pos.x, pos.y, await getDecor(userId));
-  const item = { ...old, ...pos };
+  await settleBeltsFirst(userId, old.k);
+  // Свіжий запис — конвеєр щойно міг його змінити (шахта віддала камінь, у скриню доїхало).
+  const now = JSON.parse((await r.hGet(hk, id)) ?? raw);
+  const item = { ...now, ...pos };
   await r.hSet(hk, id, JSON.stringify(item));
   // Переніс помост — кабель, що лишився над водою, знімаємо й повертаємо дріт.
   const wire = BY_ID.get(old.k)?.platform ? await pruneCables(userId) : 0;
@@ -452,6 +468,10 @@ export async function removeDecor(userId, id) {
   await lock(userId);
   const r = getRedis();
   const hk = await key(userId);
+  const first = await r.hGet(hk, id);
+  if (!first) throw new GameError(404, "not_found", "Цієї прикраси вже немає.");
+  await settleBeltsFirst(userId, JSON.parse(first).k);
+  // Після конвеєра — свіжий запис (у скриню щойно могло доїхати).
   const raw = await r.hGet(hk, id);
   if (!raw) throw new GameError(404, "not_found", "Цієї прикраси вже немає.");
   // hDel повертає 1 лише першому — повторний запит не поверне ресурси вдруге.
@@ -475,7 +495,8 @@ export async function removeDecor(userId, id) {
   if (old.k === BELT_CRATE.kind) for (const [res, n] of Object.entries(old.f ?? {})) if (n > 0) refund[res] = (refund[res] ?? 0) + n;
   // Обробник: що лежало на столі й усе готове — теж твоє.
   if (isProcessor(old.k)) for (const [res, n] of Object.entries(cutterRefund(old))) refund[res] = (refund[res] ?? 0) + n;
-  for (const [, res] of old.cv?.fl ?? []) refund[res] = (refund[res] ?? 0) + 1;
+  // Джерело конвеєра: що їхало від нього стрічкою — теж твоє.
+  for (const f of old.cv?.fl ?? []) if (typeof f?.[1] === "string") refund[f[1]] = (refund[f[1]] ?? 0) + 1;
   for (const [res, n] of Object.entries(refund)) await addResourceToInventory(userId, res, n);
   // Розібрав помост — кабель на ньому теж знімаємо (дріт повертає pruneCables).
   if (def?.platform) {

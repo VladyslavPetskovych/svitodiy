@@ -16,8 +16,8 @@ export const MINE = {
   res: "stone",
   everyMs: 30_000,
   cap: 20,
-  // Жолоб праворуч біля купи руди (px від якоря): сюди кладуть стрічку конвеєра (belts.js).
-  port: { dx: 18, dy: -2 },
+  // «Ніжки» в клітинках 8×8: конвеєр (belt-sim.js) бере камінь на будь-яку стрічку поруч, що дивиться геть.
+  foot: [4, 2],
 };
 
 const ID = /^[a-z0-9]{6,16}$/;
@@ -35,9 +35,17 @@ export async function collectMine(userId, id) {
   // Замок на шахту: подвійний тап чи двоє мешканців разом не заберуть одне двічі.
   if (!(await takeCooldown(`${owner}:${id}`, "mine", 600))) throw new GameError(429, "cooldown", "Секунду — ще вантажиш вагонетку.");
   // Під замком острова, як і конвеєр (belts.js), що теж бере камінь із шахти: удвох не візьмуть один камінь двічі.
-  // energy.js імпортує decor.js, а той — цей модуль, тож беремо замок, лише коли треба.
-  const { withEnergyLock } = await import("./energy.js");
-  const res = await withEnergyLock(owner, () => takeMine(userId, owner, id), { wait: true });
+  // Спершу конвеєр докручується до зараз — тапом береш те, що стрічка ще не забрала.
+  // energy.js і belts.js імпортують decor.js, а той — цей модуль, тож беремо їх, лише коли треба.
+  const [{ withEnergyLock }, { settleBeltsLocked }] = await Promise.all([import("./energy.js"), import("./belts.js")]);
+  const res = await withEnergyLock(
+    owner,
+    async () => {
+      await settleBeltsLocked(owner, userId);
+      return takeMine(userId, owner, id);
+    },
+    { wait: true }
+  );
   if (!res) throw new GameError(429, "cooldown", "Секунду — ще вантажиш вагонетку.");
   return res;
 }
@@ -65,5 +73,5 @@ async function takeMine(userId, owner, id) {
 
 /** Для каталогу. */
 export function mineCatalog() {
-  return { kind: MINE.kind, res: MINE.res, everySec: MINE.everyMs / 1000, cap: MINE.cap, port: MINE.port };
+  return { kind: MINE.kind, res: MINE.res, everySec: MINE.everyMs / 1000, cap: MINE.cap };
 }

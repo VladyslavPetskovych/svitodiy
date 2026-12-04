@@ -25,9 +25,9 @@ export const COOK_DROP_WEIGHTS = [
   { id: "rubber_seed", weight: 3 },
 ];
 
-function pickWeighted(entries) {
+function pickWeighted(entries, rand) {
   const total = entries.reduce((s, e) => s + e.weight, 0);
-  let r = Math.random() * total;
+  let r = rand() * total;
   for (const e of entries) {
     r -= e.weight;
     if (r <= 0) return e.id;
@@ -36,19 +36,20 @@ function pickWeighted(entries) {
 }
 
 /**
- * Повертає map resourceId -> кількість
+ * Повертає map resourceId -> кількість.
+ * rand — кубик (за замовчуванням Math.random; рибообробня конвеєра дає свій, із зерном).
  */
-export function rollCookDrops() {
+export function rollCookDrops(rand = Math.random) {
   const { min, max, extraRollChance, secondExtraChance } = COOK_DROP_ROLLS;
   let rolls = min;
-  if (Math.random() < extraRollChance) rolls += 1;
-  if (rolls >= 2 && Math.random() < secondExtraChance) rolls += 1;
+  if (rand() < extraRollChance) rolls += 1;
+  if (rolls >= 2 && rand() < secondExtraChance) rolls += 1;
   rolls = Math.min(rolls, max);
 
   /** @type {Record<string, number>} */
   const out = {};
   for (let i = 0; i < rolls; i++) {
-    const id = pickWeighted(COOK_DROP_WEIGHTS);
+    const id = pickWeighted(COOK_DROP_WEIGHTS, rand);
     out[id] = (out[id] ?? 0) + 1;
   }
   return out;

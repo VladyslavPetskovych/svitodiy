@@ -7,8 +7,8 @@ import { getFishMeta } from "../bot.js";
  * Рівні — більша комора й швидший мотор. Покращення коштує ресурсів (зокрема електромоторів
  * з електроверстата). energy — Вт·год з акумуляторів мережі за одну рибу.
  *
- * port — віконце-жолоб праворуч на помості хати (px від якоря — низ по центру): тут починається
- * стрічка конвеєра (belts.js) — вона везе рибу до скрині, найціннішу першою.
+ * foot — «ніжки» в клітинках 8×8. Конвеєр (belt-sim.js) бере рибу (найціннішу першою) на будь-яку
+ * стрічку поруч із хатою, що дивиться геть від неї, — з того боку, де суша чи поміст.
  */
 export const FISH_HUT = {
   kind: "fish_hut",
@@ -18,7 +18,7 @@ export const FISH_HUT = {
     { cap: 25, everyMs: 5 * 60_000, cost: { plank: 10, iron_ingot: 3, insulated_wire: 2, motor: 1 } },
     { cap: 50, everyMs: 4 * 60_000, cost: { plank: 16, iron_ingot: 6, glass: 2, insulated_wire: 4, motor: 2 } },
   ],
-  port: { side: "right", dx: 28, dy: -8 },
+  foot: [6, 3],
 };
 
 export const HUT_MAX_LEVEL = FISH_HUT.levels.length;

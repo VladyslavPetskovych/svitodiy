@@ -1,8 +1,8 @@
 import { getRedis, isSharedHomeHost, sharedHomeId } from "../bot.js";
-import { cablesKey, decoKey, dogsKey, farmKey, floorKey, homeKey, interiorKey, nodesKey } from "./keys.js";
+import { beltsKey, cablesKey, decoKey, dogsKey, farmKey, floorKey, homeKey, interiorKey, nodesKey } from "./keys.js";
 
-/** Усе, що належить острову (а не гравцю): будівлі й комора, декор, город, хатинка, підлога, пси, ресурси. */
-const ISLAND_KEYS = [homeKey, decoKey, farmKey, interiorKey, floorKey, dogsKey, nodesKey, cablesKey];
+/** Усе, що належить острову (а не гравцю): будівлі й комора, декор, город, хатинка, підлога, пси, ресурси, кабелі й стрічки. */
+const ISLAND_KEYS = [homeKey, decoKey, farmKey, interiorKey, floorKey, dogsKey, nodesKey, cablesKey, beltsKey];
 /** Позначка «спільний острів уже звірено з островом господаря» (значення — id господаря). */
 const pinnedKey = (shared) => `svitodiy:sharedhost:${shared}`;
 

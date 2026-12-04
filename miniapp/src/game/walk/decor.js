@@ -32,16 +32,16 @@ export const DECO_GEOM = {
   workbench: { sprite: 'workbench', fw: 3, fh: 1, act: 'workbench' },
   seed_stand: { sprite: 'seed_stand', fw: 3, fh: 1, act: 'farmshop' },
   // Шахта (server/src/game/mine.js): сама добуває камінь, тап — забрати. Спрайт — scripts/mine-art.py (з еталонного аркуша).
-  // port — жолоб праворуч біля купи руди: звідси конвеєр (walk/belts.js) везе камінь до скрині.
+  // belt — роль у конвеєрі (server/src/game/belt-sim.js): 'src' — кладе речі на будь-яку стрічку поруч, що дивиться геть;
+  // 'sink' — бере те, що привозить стрічка, що дивиться в неї; 'both' — обробник.
   // Кадр 96×96, а на мапі — удвічі менший (SPRITE_SCALE у walk/engine.js): 48×48.
-  mine: { sprite: 'mine', fw: 4, fh: 2, act: 'mine', light: { dy: -19, r: 8 }, port: { dx: 18, dy: -2 } },
-  // Скриня конвеєра (server/src/game/belts.js): кінець стрічки, сюди доїжджає риба й камінь. Спрайт — scripts/belt-art.py.
-  // sink — приймач: стрічка, що впирається в його «ніжки», везе сюди (як BELT sinks на сервері).
-  belt_crate: { sprite: 'belt_crate', fw: 3, fh: 2, act: 'crate', sink: true },
+  mine: { sprite: 'mine', fw: 4, fh: 2, act: 'mine', light: { dy: -19, r: 8 }, belt: 'src' },
+  // Скриня конвеєра (server/src/game/belts.js): кінець стрічки, сюди доїжджає все. Спрайт — scripts/belt-art.py.
+  belt_crate: { sprite: 'belt_crate', fw: 3, fh: 2, act: 'crate', belt: 'sink' },
   // Рибообробня (server/src/game/cutter-def.js): менша хата з текстури рибальської (scripts/fishhut-art.mjs).
-  // Приймач (стрічка з рибою заїжджає в будь-яку її клітинку) і джерело: нарізане йде з жолоба праворуч (port).
+  // Приймач (стрічка з рибою заїжджає з будь-якого боку) і джерело: нарізане кладе на стрічку поруч, що дивиться геть.
   // Електрична (кабель до мережі, як хата): d.g 0 — без струму (лампа мотора темна), 1 — під струмом,
-  // 2 — рубає (риба на столі й є стрічка з жолоба): кадри fish_cutter_on_0/1.
+  // 2 — рубає (ніж зайнятий): кадри fish_cutter_on_0/1.
   fish_cutter: {
     sprite: 'fish_cutter',
     icon: 'fish_cutter_on_0',
@@ -50,8 +50,7 @@ export const DECO_GEOM = {
     fw: 4,
     fh: 2,
     act: 'cutter',
-    sink: true,
-    port: { dx: 20, dy: -4 },
+    belt: 'both',
   },
   // Каменедробарка (server/src/game/cutter-def.js → STONE_CRUSHER): як рибообробня, але бере камінь із шахти.
   // Спрайт — scripts/crusher-art.mjs. d.g 0 — без струму, 1 — під струмом, 2 — дробить (кадри stone_crusher_on_0/1).
@@ -63,8 +62,7 @@ export const DECO_GEOM = {
     fw: 4,
     fh: 2,
     act: 'crusher',
-    sink: true,
-    port: { dx: 20, dy: -4 },
+    belt: 'both',
   },
   // Дощувач поливає грядки довкола (радіус — catalog.farm.sprinklerR), бризкає водою.
   sprinkler: { sprite: 'sprinkler', fw: 1, fh: 1, spray: true },
@@ -109,7 +107,7 @@ export const DECO_GEOM = {
   },
   // Рибальська хата (server/src/game/fishhut.js): спрайт за рівнем (d.lv 1…3), ліхтар світить, коли в її мережі
   // є енергія (d.g 1). shoreline — ставлять на березі чи помості, біля самої води; sides — підходять з будь-якого
-  // боку, де можна стати (спереду часто вода). port — жолоб праворуч на помості, куди під'єднається конвеєр.
+  // боку, де можна стати (спереду часто вода). Конвеєр бере рибу з будь-якого боку, де суша чи поміст.
   fish_hut: {
     sprite: 'fish_hut_1',
     icon: 'fish_hut_3_on',
@@ -119,7 +117,7 @@ export const DECO_GEOM = {
     act: 'fishhut',
     shoreline: true,
     sides: true,
-    port: { dx: 28, dy: -8 },
+    belt: 'src',
   },
   // Посаджене дерево: спрайт за стадією росту (d.g рахує IslandWalk); останню — за породою (d.sp).
   // Коли виросте, сервер ставить на його місце справжнє дерево (server/src/game/trees.js).

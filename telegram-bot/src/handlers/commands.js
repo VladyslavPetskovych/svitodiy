@@ -15,6 +15,7 @@ import {
 } from "../nastia/board.js";
 import { registerDumosvitQuizHandler } from "../dumosvit/scheduler.js";
 import { registerAdminHandlers } from "../admin/handlers.js";
+import { registerFullRemindHandlers } from "../islandRemind.js";
 import { registerFishingHandlers } from "./fishingPanel.js";
 import { registerMenuHandlers, replyMainMenu } from "./menuHandlers.js";
 
@@ -46,6 +47,7 @@ export function registerCommandHandlers(bot) {
   registerDumosvitQuizHandler(bot);
   registerFishingHandlers(bot);
   registerAdminHandlers(bot);
+  registerFullRemindHandlers(bot);
 
   /** Лише для ID з BOT_ADMIN_USER_IDS у .env — докинути ✨ після нового Redis на сервері */
   bot.command("grant_balance", async (ctx) => {

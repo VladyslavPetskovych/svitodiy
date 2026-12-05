@@ -5,6 +5,7 @@ import cors from "cors";
 import express from "express";
 import { connectRedis } from "./bot.js";
 import { buildApiRouter } from "./routes.js";
+import { startFullReminders } from "./game/fullReminder.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -42,6 +43,11 @@ app.get("/api/ping", (_req, res) => {
 app.use("/api", buildApiRouter(BOT_TOKEN));
 
 await connectRedis();
+
+// Нагадування в чат «острів повний» (раз на день). Лише в продакшені — локальний сервер, що дивиться в чужий
+// Redis, не писатиме справжнім гравцям; увімкнути / вимкнути явно — FULL_REMINDERS=1 / 0.
+const remindOn = process.env.FULL_REMINDERS ? process.env.FULL_REMINDERS === "1" : process.env.NODE_ENV === "production";
+if (remindOn) startFullReminders(BOT_TOKEN);
 
 app.listen(PORT, () => {
   console.log(`[server] http://localhost:${PORT}`);

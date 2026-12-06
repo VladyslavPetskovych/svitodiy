@@ -7,14 +7,17 @@
  *   node scripts/sd-sprite.mjs "..." --name barrel --pick 3 --to public/game/x/barrel.png
  *
  * Прапорці: --size WxH (обов'язково), --seeds 1,2,3,4 (типово), --name (типово з промпту),
- *   --no-outline (для zimage контур і так не додається — модель малює свій), --shadow, --avoid "person, hand" (чого не малювати), --flags "--rotate -45 --tol 60"
- *   (сирі прапорці pixelize.py), --steps N, SD_MODEL=sdxl — стара модель.
+ *   --no-outline (для flux2/zimage контур і так не додається — модель малює свій), --shadow, --avoid "person, hand" (чого не малювати), --flags "--rotate -45 --tol 60"
+ *   (сирі прапорці pixelize.py), --steps N.
+ *   --ref game — справжні спрайти гри (машини «Електрики») як зразок стилю: чистіший, «крупніший» піксель і палітра гри
+ *   (лише flux2; без цього дрібні текстури в малому спрайті — каша). --ref frames:lighthouse_3,house_1 — інші кадри атласу,
+ *   --ref <png> — свій зразок. --edit — змінити сам зразок за промптом («той самий маяк, але з електричною лампою»). Модель — FLUX.2-klein (типово); SD_MODEL=zimage / sdxl — старші.
  * Вихід: art/sprite-ai/<name>/ (у .gitignore): raw/<seed>.png, <seed>.png (спрайт), <seed>-x6.png, sheet.png.
  */
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
-import { MODEL, NEGATIVE, ROOT, pixelize, sdDraw } from './sd-lib.mjs'
+import { MODEL, NEGATIVE, ROOT, pixelize, sdDraw, styleRef } from './sd-lib.mjs'
 
 const argv = process.argv.slice(2)
 const opt = (k, d) => {
@@ -30,9 +33,18 @@ if (!prompt || !size) {
 const name = opt('--name', prompt.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40))
 const seeds = opt('--seeds', '1,2,3,4').split(',').map(Number)
 const dir = join(ROOT, 'art/sprite-ai', name)
-// Сирі картинки різних моделей не змішуємо.
-const rawDir = join(dir, MODEL === 'zimage' ? 'raw' : `raw-${MODEL}`)
+// Сирі картинки різних моделей не змішуємо ('raw' — історично Z-Image; flux2 → raw-flux2, зі зразком — raw-flux2-ref).
+const refArg = opt('--ref')
+const rawDir = join(dir, (MODEL === 'zimage' ? 'raw' : `raw-${MODEL}`) + (refArg ? '-ref' : ''))
 mkdirSync(rawDir, { recursive: true })
+let ref = []
+if (refArg && !argv.includes('--pixelize') && !argv.includes('--pick')) {
+  if (refArg === 'game' || refArg.startsWith('frames:')) {
+    const sheet = join(dir, 'style-ref.png')
+    if (!styleRef(sheet, refArg === 'game' ? undefined : refArg.slice(7).split(','))) process.exit(1)
+    ref = [sheet]
+  } else ref = [resolve(refArg)]
+}
 
 const pick = opt('--pick')
 if (pick) {
@@ -50,7 +62,7 @@ const steps = opt('--steps') ? Number(opt('--steps')) : undefined
 const done = []
 for (const seed of seeds) {
   const raw = join(rawDir, `${seed}.png`)
-  if (!argv.includes('--pixelize') && !existsSync(raw) && !sdDraw(prompt, raw, { seed, negative, steps })) continue
+  if (!argv.includes('--pixelize') && !existsSync(raw) && !sdDraw(prompt, raw, { seed, negative, steps, ref, edit: argv.includes('--edit') })) continue
   if (existsSync(raw) && pixelize(raw, join(dir, `${seed}.png`), size, flags)) done.push(seed)
 }
 

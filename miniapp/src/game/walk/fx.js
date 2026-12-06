@@ -230,12 +230,14 @@ export function createParticles(max = 900) {
     /**
      * Сніжинка: падає повільно, з вітром, і лягає на землю. Коли пул і так повний на дві третини —
      * пропускаємо: завірюха не повинна з'їсти місце диму, вогню й пилу з-під лопати.
+     * scale — розмір сніжинки (менше 1 — дрібний зимовий сніжок на рідному острові).
      */
-    snow(x, z, wind = -8) {
+    snow(x, z, wind = -8, scale = 1) {
       if (count > max * 0.65) return
       const h = 40 + Math.random() * 40
       const vy = -(15 + Math.random() * 10)
-      emit(P.snow, x, h, z, wind + rand(4), vy, rand(3), h / -vy + 0.3, 1.3 + Math.random() * 0.7, 1.3, SNOWFLAKE)
+      const s = (1.3 + Math.random() * 0.7) * scale
+      emit(P.snow, x, h, z, wind + rand(4), vy, rand(3), h / -vy + 0.3, s, 1.3 * scale, SNOWFLAKE)
     },
     /** Світлячок: повільно кружляє над землею кілька секунд. */
     firefly(x, z) {

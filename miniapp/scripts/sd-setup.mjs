@@ -2,12 +2,13 @@
  * Встановити / перевірити локальну модель для спрайтів (stable-diffusion.cpp, Vulkan) у SD_HOME (типово ~/sd).
  * Ідемпотентно: качає лише відсутнє (докачує перервані файли), тож можна запускати будь-коли.
  *
- *   node scripts/sd-setup.mjs            — встановити все відсутнє (основна модель Z-Image-Turbo)
+ *   node scripts/sd-setup.mjs            — встановити все відсутнє (основна модель FLUX.2-klein 4B)
+ *   node scripts/sd-setup.mjs --zimage   — ще й Z-Image-Turbo (попередня основна, SD_MODEL=zimage)
  *   node scripts/sd-setup.mjs --sdxl     — ще й стару SDXL + pixel-art-xl (запасна, SD_MODEL=sdxl)
  *   node scripts/sd-setup.mjs --update   — оновити сам stable-diffusion.cpp до останнього релізу
  *   node scripts/sd-setup.mjs --check    — лише показати, чого бракує
  *
- * Потрібно: curl і tar (є у Windows 10+), ~9 ГБ місця, GPU з Vulkan і ≥8 ГБ VRAM (менше — див. --offload у sd-lib).
+ * Потрібно: curl і tar (є у Windows 10+), ~8 ГБ місця, GPU з Vulkan і ≥8 ГБ VRAM (бюджет VRAM — SD_MAX_VRAM у sd-lib).
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
@@ -16,9 +17,17 @@ import { SD } from './sd-lib.mjs'
 
 const HF = 'https://huggingface.co'
 /** [шлях у SD_HOME, URL, очікуваний розмір у байтах] */
+/** Текстовий енкодер — спільний для FLUX.2-klein і Z-Image. */
+const QWEN = ['models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf', `${HF}/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, 2497281120]
+/** Основна (з 2026-12-05): FLUX.2-klein 4B, Apache-2.0 — краще слухає промпт і втричі швидша за Z-Image. */
+const FLUX2 = [
+  ['models/flux-2-klein-4b-Q8_0.gguf', `${HF}/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf`, 4300629440],
+  QWEN,
+  ['models/flux2-vae.safetensors', `${HF}/Comfy-Org/Flux-2-Klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors`, 336211292],
+]
 const ZIMAGE = [
   ['models/z_image_turbo-Q6_K.gguf', `${HF}/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q6_K.gguf`, 5263239104],
-  ['models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf', `${HF}/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, 2497281120],
+  QWEN,
   ['models/ae.safetensors', `${HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors`, 335304388],
 ]
 const SDXL = [
@@ -29,7 +38,7 @@ const SDXL = [
 
 const args = process.argv.slice(2)
 const check = args.includes('--check')
-const files = [...ZIMAGE, ...(args.includes('--sdxl') ? SDXL : [])]
+const files = [...FLUX2, ...(args.includes('--zimage') ? ZIMAGE.filter((f) => f !== QWEN) : []), ...(args.includes('--sdxl') ? SDXL : [])]
 let missing = 0
 
 const run = (cmd, a) => spawnSync(cmd, a, { stdio: 'inherit' }).status === 0
@@ -72,6 +81,10 @@ for (const [rel, url, bytes] of files) {
   mkdirSync(join(p, '..'), { recursive: true })
   console.log(`↓ ${rel}`)
   // curl інколи завершується з кодом 0 на обірваному з'єднанні — докачуємо (-C -), доки розмір не збіжеться.
+  // Перед кожною спробою — чи є місце: повний диск ламає й саму модель (VRAM-обмін і файл підкачки).
+  const free = Number(spawnSync('powershell', ['-NoProfile', '-Command', `(Get-PSDrive ${SD[0]}).Free`], { encoding: 'utf8' }).stdout) || Infinity
+  if (free < bytes - Math.max(0, size(p)) + 2e9)
+    throw new Error(`на диску ${SD[0]}: лише ${(free / 1e9).toFixed(1)} ГБ — треба ще ${((bytes - Math.max(0, size(p))) / 1e9 + 2).toFixed(1)} ГБ для ${rel} (із запасом 2 ГБ)`)
   for (let i = 0; i < 10 && size(p) !== bytes; i++) run('curl', ['-fL', '--retry', '5', '-C', '-', '--progress-bar', '-o', p, url])
   if (size(p) !== bytes) throw new Error(`не вдалося завантажити ${url} (${size(p)}/${bytes} байт)`)
 }

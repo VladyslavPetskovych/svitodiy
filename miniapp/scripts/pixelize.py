@@ -48,7 +48,7 @@ def game_palette():
     return np.unique(px, axis=0).astype(np.float64)
 
 
-def remove_background(rgb, tol, grey=3.0):
+def remove_background(rgb, tol, grey=3.0, holes=0):
     """
     Заливка від країв: усе, що схоже на колір кутів і з'єднане з краєм, — фон.
     М'яку сіру тінь, яку модель кладе під предмет, теж вважаємо фоном: вона безбарвна
@@ -81,6 +81,27 @@ def remove_background(rgb, tol, grey=3.0):
             if 0 <= ny < h and 0 <= nx < w and close[ny, nx] and not seen[ny, nx]:
                 seen[ny, nx] = True
                 q.append((ny, nx))
+    if holes:
+        # Фон, замкнений усередині (між кабелем і вежею, у ручці кошика): чисто фонові шматки
+        # (без «тіньового» допуску), не менші за holes px сирої картинки. Дрібні білі відблиски — лишаються.
+        pure = (dist < tol) & ~seen
+        lab = np.zeros((h, w), np.int32)
+        for sy, sx in zip(*np.nonzero(pure)):
+            if lab[sy, sx]:
+                continue
+            part = [(sy, sx)]
+            lab[sy, sx] = 1
+            i = 0
+            while i < len(part):
+                y, x = part[i]
+                i += 1
+                for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                    if 0 <= ny < h and 0 <= nx < w and pure[ny, nx] and not lab[ny, nx]:
+                        lab[ny, nx] = 1
+                        part.append((ny, nx))
+            if len(part) >= holes:
+                ys, xs = zip(*part)
+                seen[list(ys), list(xs)] = True
     return ~seen  # True — об'єкт
 
 
@@ -268,6 +289,7 @@ def main():
     p.add_argument('--fill', type=float, default=0.5, help='частка блоку, щоб піксель був непрозорим')
     p.add_argument('--colors', type=int, default=0, help='максимум кольорів (0 — без обмеження; обмеження з'"'"'їдає рідкісні яскраві акценти)')
     p.add_argument('--grid', action='store_true', help='спершу знайти «піксельну» сітку AI (≈8 px на піксель)')
+    p.add_argument('--holes', type=int, default=0, help='прибрати й замкнений усередині фон, якщо шматок ≥ N px сирої картинки (напр. 4000)')
     p.add_argument('--outline', action='store_true')
     p.add_argument('--shadow', action='store_true')
     p.add_argument('--main', type=float, default=0, help='лишити лише головний предмет: шматки ≥ цієї частки найбільшого (напр. 0.3)')
@@ -283,7 +305,7 @@ def main():
         raw = raw.rotate(a.rotate, Image.NEAREST if square else Image.BICUBIC, expand=True, fillcolor=raw.getpixel((0, 0)))
         a.grid = a.grid and square
     src = np.asarray(raw)
-    mask = remove_background(src, a.tol, a.grey)
+    mask = remove_background(src, a.tol, a.grey, a.holes)
     if a.main:
         mask = keep_main(mask, a.main)
     if a.grid:

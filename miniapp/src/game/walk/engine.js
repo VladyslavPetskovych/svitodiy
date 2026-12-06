@@ -533,6 +533,17 @@ export function createWalk(canvas, assets, cb) {
   let rainAcc = 0
   let snowAcc = 0
   let flyAcc = 0
+  /** Зима (грудень — лютий): на рідному острові зрідка падає дрібний сніжок. Місяць перевіряємо раз на хвилину. */
+  let winterAt = -Infinity
+  let winterNow = false
+  const winterSeason = () => {
+    if (t - winterAt > 60) {
+      winterAt = t
+      const m = new Date().getMonth()
+      winterNow = m === 11 || m <= 1
+    }
+    return winterNow
+  }
 
   /** Крок неба: колір, туман, блискавка, дощ і світлячки. */
   function skyStep(dt) {
@@ -586,6 +597,13 @@ export function createWalk(canvas, assets, cb) {
         rainAcc -= 1
         particles.rain(rig.focus.x + (Math.random() - 0.5) * 340 * spread, rig.focus.y + (Math.random() - 0.5) * 320 * spread)
       }
+    } else if (winterSeason()) {
+      // Зима на рідному острові: зрідка пролітають дрібні сніжинки — лише настрій, не завірюха.
+      snowAcc += dt * 3.5 * spread * spread
+      while (snowAcc >= 1) {
+        snowAcc -= 1
+        particles.snow(rig.focus.x + (Math.random() - 0.5) * 340 * spread, rig.focus.y + (Math.random() - 0.5) * 320 * spread, -5, 0.6)
+      }
     }
     // Світлячки — тихими ночами, без дощу.
     if (n > 0.6 && skyNow.rain < 0.2 && !scene.snowy) {
@@ -632,6 +650,8 @@ export function createWalk(canvas, assets, cb) {
   let netHL = null
   let wireAt = -1 // коли востаннє перемальовували кабелі (вони анімовані — струм біжить)
   const dimMats = new Map() // матеріал спрайта → притемнена копія (для режиму електрики)
+  const glassMats = new Map() // матеріал спрайта → прозора копія (режим конвеєра)
+  const glassMachineMats = new Map() // те саме для будівель конвеєра — прозорі ледь-ледь
   let ghost = null // { kind, x, y, uid?, ok, reason? }
   const ghostVis = { x: 0, y: 0, born: -1, badAt: -1 }
   let selected = null
@@ -1161,7 +1181,7 @@ export function createWalk(canvas, assets, cb) {
       const onWall = p.layer === 'wall'
       const g = spriteGeo(p.s, flat)
       if (!g) continue
-      const mesh = new THREE.Mesh(g, mode === 'power' && !ELECTRIC.has(p.kind) ? dimmedMat(p.s) : matOf(p.s))
+      const mesh = new THREE.Mesh(g, modeMat(p, flat))
       mesh.position.set(p.x, flat ? 0.02 : 0, p.y)
       mesh.renderOrder = flat ? -10 : 0
       if (onWall) mountOnWall(p, mesh)
@@ -1214,6 +1234,31 @@ export function createWalk(canvas, assets, cb) {
     for (const s of fx.sprays ?? []) emitters.push({ e: s, kind: 'spray', acc: Math.random() })
     for (const f of fx.fires) emitters.push({ e: f, kind: 'fire', acc: 0 })
     if (editing()) drawGrid()
+  }
+
+  /** Матеріал речі в поточному режимі: електрика гасить усе, що не прилад, конвеєр робить будівлі прозорими. */
+  function modeMat(p, flat) {
+    if (mode === 'power' && !ELECTRIC.has(p.kind)) return dimmedMat(p.s)
+    if (mode === 'belt' && !flat) return seeThroughMat(p.s, !!(p.uid && beltRole(p.kind)))
+    return matOf(p.s)
+  }
+
+  /**
+   * Режим конвеєра: усе, що стоїть, — прозоре, щоб було видно стрічку й клітинки за деревами та хатами.
+   * Будівлі конвеєра (machine) — лише трохи прозорі: їх треба впізнати й у них цілитись.
+   */
+  function seeThroughMat(name, machine) {
+    const base = matOf(name)
+    const cache = machine ? glassMachineMats : glassMats
+    let m = cache.get(base)
+    if (!m) {
+      m = crispPixels(base.clone())
+      m.opacity = machine ? 0.62 : 0.3
+      m.alphaTest = 0.01
+      m.depthWrite = false // крізь прозоре видно і те, що стоїть позаду
+      cache.set(base, m)
+    }
+    return m
   }
 
   /**
@@ -3517,7 +3562,7 @@ export function createWalk(canvas, assets, cb) {
         if (o.geometry && ![...geoCache.values()].includes(o.geometry)) o.geometry.dispose()
         if (o.material) o.material.dispose()
       })
-      for (const m of [...Object.values(sheetMats), ...Object.values(ghostMats), ...dimMats.values()]) m.dispose() // і ті, якими цього разу не малювали
+      for (const m of [...Object.values(sheetMats), ...Object.values(ghostMats), ...dimMats.values(), ...glassMats.values(), ...glassMachineMats.values()]) m.dispose() // і ті, якими цього разу не малювали
       for (const tex of [glowTex, blobTex, beamTex, gridTex, heroTex, ...Object.values(foamSheets).map((f) => f.tex)]) tex.dispose()
       for (const g of heroGeos) g.dispose()
       lightScene.traverse((o) => o.material?.dispose())
